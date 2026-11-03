@@ -901,6 +901,13 @@ def _load_library(library_path: str | Path | None) -> Any:
     errors: list[str] = []
     loader = _ctypes_loader()
     for candidate in _library_candidates(library_path):
+        # Resolve selected files before caching or loading. A relative basename
+        # passed to dlopen would search system directories instead of that file.
+        # Bare string candidates intentionally retain system-loader semantics.
+        if isinstance(candidate, Path):
+            candidate = Path(
+                os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+            )
         key = _canonical_library_key(candidate)
         with _library_load_lock:
             cached = _library_handle_cache.get(key)
@@ -911,7 +918,6 @@ def _load_library(library_path: str | Path | None) -> Any:
             try:
                 load_path = str(candidate)
                 if platform.system() == "Windows" and isinstance(candidate, Path):
-                    load_path = str(candidate.expanduser().resolve())
                     directory = str(Path(load_path).parent)
                     add_directory = getattr(os, "add_dll_directory", None)
                     if (
@@ -943,7 +949,9 @@ def _load_library(library_path: str | Path | None) -> Any:
             "and keep dependency DLLs alongside it."
         )
     raise TransportError(
-        "Unable to load CANFD vendor library. The system loader is tried by default; "
+        "Unable to load CANFD vendor library. The system loader and installation "
+        "directories are tried by default; the SDK does not add the current "
+        "working directory. "
         "pass library_path=... or set "
         f"{_ENV_LIBRARY_PATH} to the libcanbus.so/HCanbus.dll path if the library is "
         f"not installed in a system search path.{platform_hint} Attempted:\n{attempted}"
@@ -981,7 +989,6 @@ def _library_candidates(library_path: str | Path | None) -> list[str | Path]:
         candidates.append(Path("/usr/local/lib") / library_name)
     candidates.append(package_root / "vendor" / "libcanbus" / library_name)
     candidates.append(package_root / "hand" / library_name)
-    candidates.append(Path.cwd() / library_name)
     return candidates
 
 

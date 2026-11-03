@@ -690,14 +690,131 @@ def test_library_candidates_use_explicit_or_env_without_silent_fallback(
     assert backend._library_candidates(None) == [Path("/env/libcanbus.so")]
 
 
-def test_library_candidates_default_to_system_loader() -> None:
-    candidates = backend._library_candidates(None)
+@pytest.fixture(params=["Linux", "Windows"])
+def library_search_platform(monkeypatch, request):
+    monkeypatch.setattr(backend.platform, "system", lambda: request.param)
+    monkeypatch.delenv("LINKERBOT_CANFD_LIB", raising=False)
+    monkeypatch.setattr(backend, "_library_handle_cache", {})
+    monkeypatch.setattr(backend, "_dll_directory_handles", {})
+    monkeypatch.setattr(backend, "_preload_vendor_dependencies", lambda: None)
+    monkeypatch.setattr(backend.os, "add_dll_directory", None, raising=False)
+    return request.param
 
-    assert candidates[0] == backend._default_library_name()
-    assert any(
-        Path(candidate).parts[-2:] == ("hand", "libcanbus.so")
-        for candidate in candidates
+
+def test_library_candidates_default_to_system_loader(
+    library_search_platform, monkeypatch, tmp_path
+) -> None:
+    package_root = tmp_path / "installation"
+    monkeypatch.setattr(
+        backend, "__file__", str(package_root / "linkerbot_transport/canfd/backend.py")
     )
+    monkeypatch.chdir(tmp_path)
+    candidates = backend._library_candidates(None)
+    name = backend._default_library_name()
+
+    expected = [name]
+    if library_search_platform != "Windows":
+        expected.append(Path("/usr/local/lib") / name)
+    expected.extend(
+        [package_root / "vendor/libcanbus" / name, package_root / "hand" / name]
+    )
+    assert candidates == expected
+
+
+def test_default_library_search_does_not_load_a_cwd_library(
+    library_search_platform, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    local_library = tmp_path / backend._default_library_name()
+    local_library.touch()
+    calls = []
+
+    def load(candidate):
+        calls.append(candidate)
+        # Model a loadable local binary with all earlier installation
+        # candidates missing. Loading it must require explicit selection.
+        if candidate == str(local_library):
+            return object()
+        raise OSError("not installed")
+
+    monkeypatch.setattr(backend, "_ctypes_loader", lambda: load)
+    with pytest.raises(TransportError, match="library_path"):
+        backend._load_library(None)
+    assert str(local_library) not in calls
+    assert backend._library_handle_cache == {}
+
+
+def test_default_system_loader_selection_is_shared_across_cwd_changes(
+    library_search_platform, monkeypatch, tmp_path
+):
+    calls = []
+    handle = object()
+
+    def load(candidate):
+        calls.append(candidate)
+        return handle
+
+    monkeypatch.setattr(backend, "_ctypes_loader", lambda: load)
+    assert backend._load_library(None) is handle
+    monkeypatch.chdir(tmp_path)
+    assert backend._load_library(None) is handle
+    assert calls == [backend._default_library_name()]
+
+
+@pytest.mark.parametrize("selection", ["argument", "environment"])
+@pytest.mark.parametrize("spelling", ["name", "dot", "home"])
+def test_selected_library_path_is_used_for_loading_and_caching(
+    library_search_platform, monkeypatch, tmp_path, selection, spelling
+):
+    monkeypatch.chdir(tmp_path)
+    name = backend._default_library_name()
+    path = {"name": name, "dot": f"./{name}", "home": f"~/minicanfd/{name}"}[spelling]
+    expected = str(Path(path).expanduser().resolve())
+    calls = []
+    handle = object()
+
+    def load(candidate):
+        calls.append(candidate)
+        return handle
+
+    monkeypatch.setattr(backend, "_ctypes_loader", lambda: load)
+    if selection == "environment":
+        monkeypatch.setenv("LINKERBOT_CANFD_LIB", path)
+        assert backend._load_library(None) is handle
+    else:
+        assert backend._load_library(path) is handle
+    # An absolute spelling must reuse the exact handle just loaded, rather
+    # than cache an unrelated system-loader result under the local file key.
+    assert backend._load_library(Path(expected)) is handle
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("selection", ["argument", "environment"])
+def test_selected_missing_library_does_not_use_another_installed_or_cwd_file(
+    library_search_platform, monkeypatch, tmp_path, selection
+):
+    monkeypatch.chdir(tmp_path)
+    name = backend._default_library_name()
+    (tmp_path / name).touch()
+    missing = tmp_path / "missing" / name
+    calls = []
+
+    def load(candidate):
+        calls.append(candidate)
+        if candidate == str(missing):
+            raise OSError("selected library is missing")
+        return object()
+
+    monkeypatch.setattr(backend, "_ctypes_loader", lambda: load)
+    if selection == "argument":
+        monkeypatch.setenv("LINKERBOT_CANFD_LIB", str(tmp_path / name))
+        path = missing
+    else:
+        monkeypatch.setenv("LINKERBOT_CANFD_LIB", str(missing))
+        path = None
+    with pytest.raises(TransportError, match="selected library is missing"):
+        backend._load_library(path)
+    assert calls == [str(missing)]
 
 
 def test_load_library_error_mentions_configuration(
