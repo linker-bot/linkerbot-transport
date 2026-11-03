@@ -24,6 +24,25 @@ resource can be released explicitly. Recovery creates a new connection
 generation, closes routes from the previous generation, and does not replay
 previous commands. Register routes again after recovery.
 
+Concurrent lifecycle calls are serialized. A synchronous callback cannot reenter
+`open()`, `close()` or `recover()` while another lifecycle operation on that
+transport is in progress: it raises `DeviceNotReadyError` without replacing the
+outer operation's resources. Return from the callback and retry afterward.
+The pool similarly rejects reentrant acquire/cleanup for the same key while its
+factory, open, recover or close is running; it does not issue a new lease.
+If ordinary startup fails and rollback receives a process interrupt, the
+interrupt propagates with the startup failure as its cause and any pending
+cleanup owner is retained. An original process interrupt remains primary.
+
+Classic and FD dispatchers bound the wait for another backend-close attempt and
+retain cleanup responsibility on `TimeoutError`. Worker joins and transmit-drain
+waits have separate budgets, not a single one-second stop deadline. An underlying
+driver shutdown call without a timeout cannot be preempted by the SDK.
+
+Classic CAN queued-send worker startup failure also stops the dispatcher and
+requires a new dispatcher or transport recovery. The original startup interrupt
+propagates, and later sends cannot retry the same uncertain `Thread.start()`.
+
 Use `SharedTransportPool` when several SDK devices share one physical channel.
 The first lease opens the transport and the final lease closes it. A transport
 whose cleanup is still pending remains in the pool. The releasing lease can
@@ -70,6 +89,10 @@ finally:
 Responses using several arbitration IDs can be registered atomically with
 `subscribe_routes()`. The complete group shares one bounded queue and arrival
 order; registration either claims every key or fails without claiming any.
+Input iteration stops after at most `max_routes + 1` keys, so an oversized or
+infinite iterable is rejected without being fully materialized. `try_receive()`
+returns `None` only while the inbox is active and empty; terminal errors,
+including `TimeoutError`, propagate just as they do from `receive()`.
 
 `CANTransport` also accepts `route_key_of` for protocols that encode a changing
 address in the CAN ID. The extractor receives the original `can.Message`, must
@@ -126,6 +149,8 @@ routes again; failed commands are never replayed. The health snapshot's
 receive, so it is distinct from the transmit failure streak. A terminal send
 fault is not counted twice through its callback and receipt, and a late error
 from an old send cannot update a recovered generation.
+A late successful send still increases cumulative physical transmit counters,
+but cannot reset the replacement connection's error count or transmit timestamp.
 
 ## Send receipts
 

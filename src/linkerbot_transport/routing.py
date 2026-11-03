@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from itertools import islice
 from typing import Generic, TypeVar
 
 from ._event_order import next_event_order
@@ -162,6 +163,16 @@ class _RouteState(Generic[MessageT, RouteKeyT]):
             self._on_dequeue()
             return message
 
+    def try_receive(self) -> RoutedMessage[MessageT, RouteKeyT] | None:
+        with self._condition:
+            if not self._active:
+                raise self._close_error
+            if not self._items:
+                return None
+            message = self._items.popleft()
+            self._on_dequeue()
+            return message
+
     def close(self, error: BaseException) -> tuple[int, bool]:
         with self._condition:
             if not self._active:
@@ -269,12 +280,12 @@ class RouteSubscription(Generic[MessageT, RouteKeyT]):
         return self._state.receive(timeout_s)
 
     def try_receive(self) -> RoutedMessage[MessageT, RouteKeyT] | None:
-        """Return the next matching message immediately, or ``None``."""
+        """Poll immediately; return None only for a healthy empty inbox.
 
-        try:
-            return self._state.receive(0.0)
-        except TimeoutError:
-            return None
+        Terminal errors propagate unchanged, including TimeoutError.
+        """
+
+        return self._state.try_receive()
 
     def get_health(self) -> RouteHealth[RouteKeyT]:
         """Return current inbox counters without transport I/O."""
@@ -412,7 +423,9 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
         validation, exclusivity, or registry-capacity checks fail.
         """
 
-        keys = tuple(route_keys)
+        # An oversized group cannot fit even an empty registry. Bound input
+        # consumption before allocating or holding up the transport state lock.
+        keys = tuple(islice(route_keys, self._max_routes + 1))
         if not keys:
             raise ValidationError("route_keys must not be empty")
         for route_key in keys:

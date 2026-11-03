@@ -434,11 +434,16 @@ class CANFDInterface:
         except BaseException as error:
             try:
                 self.close()
-            except BaseException:
+            except BaseException as cleanup_error:
                 _logger.exception(
                     "CAN FD initialization cleanup failed; close must retry"
                 )
                 setattr(error, "_failed_interface", self)
+                if isinstance(error, Exception) and not isinstance(
+                    cleanup_error, Exception
+                ):
+                    setattr(cleanup_error, "_failed_interface", self)
+                    raise cleanup_error from error
             raise
 
     @property

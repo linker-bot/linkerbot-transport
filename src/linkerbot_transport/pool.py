@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from .contracts import TransportLifecycle
-from .errors import ClosedError, ValidationError
+from .errors import ClosedError, DeviceNotReadyError, ValidationError
 
 TransportT = TypeVar("TransportT", bound=TransportLifecycle)
 _LOGGER = logging.getLogger(__name__)
@@ -87,6 +88,7 @@ class SharedTransportPool(Generic[TransportT]):
     def __init__(self) -> None:
         self._entries: dict[Hashable, _PoolEntry[TransportT]] = {}
         self._lock = threading.RLock()
+        self._operations: set[Hashable] = set()
 
     def acquire(
         self, key: Hashable, factory: Callable[[], TransportT]
@@ -100,7 +102,7 @@ class SharedTransportPool(Generic[TransportT]):
         except TypeError as error:
             raise ValidationError("transport pool key must be hashable") from error
 
-        with self._lock:
+        with self._key_operation(key):
             entry = self._entries.get(key)
             if entry is None:
                 transport = factory()
@@ -138,7 +140,7 @@ class SharedTransportPool(Generic[TransportT]):
         entry in the pool for another close or recovery attempt.
         """
 
-        with self._lock:
+        with self._key_operation(key):
             entry = self._entries.get(key)
             if entry is None or entry.leases > 0:
                 return
@@ -159,7 +161,7 @@ class SharedTransportPool(Generic[TransportT]):
             return tuple(self._entries)
 
     def _release(self, key: Hashable, transport: TransportT) -> None:
-        with self._lock:
+        with self._key_operation(key):
             entry = self._entries.get(key)
             if entry is None or entry.transport is not transport:
                 raise ClosedError("transport lease does not belong to this pool")
@@ -176,6 +178,21 @@ class SharedTransportPool(Generic[TransportT]):
                 raise
             else:
                 del self._entries[key]
+
+    @contextmanager
+    def _key_operation(self, key: Hashable) -> Iterator[None]:
+        with self._lock:
+            if key in self._operations:
+                raise DeviceNotReadyError(
+                    "transport pool lifecycle operation already in progress for this key"
+                )
+            try:
+                # Mark before the factory too: callbacks must not recursively
+                # construct a second owner before an entry has been installed.
+                self._operations.add(key)
+                yield
+            finally:
+                self._operations.discard(key)
 
     def _retry_close(self, key: Hashable, transport: TransportT) -> None:
         """Close only the same idle retained object; never touch a newer owner."""

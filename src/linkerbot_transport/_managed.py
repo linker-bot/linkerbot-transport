@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Generic, Protocol, TypeVar
 
 from .contracts import TransportHealth, TransportState
@@ -88,6 +89,7 @@ class ManagedMessageTransport(Generic[MessageT]):
             monotonic=monotonic,
         )
         self._operation_lock = threading.RLock()
+        self._operation: str | None = None
         self._state_lock = threading.RLock()
         self._state = TransportState.CLOSED
         self._dispatcher: DispatcherLike[MessageT] | None = None
@@ -110,7 +112,7 @@ class ManagedMessageTransport(Generic[MessageT]):
     def open(self) -> None:
         """Create the dispatcher once and mark the connection open."""
 
-        with self._operation_lock:
+        with self._lifecycle_operation("open"):
             with self._state_lock:
                 if self._state is TransportState.OPEN:
                     return
@@ -168,6 +170,12 @@ class ManagedMessageTransport(Generic[MessageT]):
                             self._dispatcher = dispatcher
                             self._receive_callback = on_message
                         self._record_error(cleanup_error, faulted=True)
+                        if isinstance(error, Exception) and not isinstance(
+                            cleanup_error, Exception
+                        ):
+                            with self._state_lock:
+                                self._opening_error = None
+                            raise cleanup_error from error
                 classified = self._record_error(error, faulted=True)
                 with self._state_lock:
                     self._opening_error = None
@@ -178,7 +186,7 @@ class ManagedMessageTransport(Generic[MessageT]):
     def close(self) -> None:
         """Stop the owned dispatcher, retaining it when shutdown must retry."""
 
-        with self._operation_lock:
+        with self._lifecycle_operation("close"):
             with self._state_lock:
                 if self._state is TransportState.CLOSED:
                     return
@@ -222,6 +230,7 @@ class ManagedMessageTransport(Generic[MessageT]):
         """Close and replace the connection without replaying sent messages."""
 
         with self._operation_lock:
+            self._raise_if_lifecycle_busy()
             with self._state_lock:
                 had_connection = self._generation > 0
             self.close()
@@ -229,6 +238,25 @@ class ManagedMessageTransport(Generic[MessageT]):
             if had_connection:
                 with self._state_lock:
                     self._reconnect_count += 1
+
+    @contextmanager
+    def _lifecycle_operation(self, operation: str) -> Iterator[None]:
+        with self._operation_lock:
+            self._raise_if_lifecycle_busy()
+            try:
+                self._operation = operation
+                yield
+            finally:
+                self._operation = None
+
+    def _raise_if_lifecycle_busy(self) -> None:
+        # RLock serializes other threads but permits synchronous callbacks to
+        # reenter. Such callbacks must not replace resources the outer owner
+        # is still cleaning up. recover's own close/open remain sequential.
+        if self._operation is not None:
+            raise DeviceNotReadyError(
+                f"transport lifecycle operation already in progress: {self._operation}"
+            )
 
     def send(self, message: MessageT) -> SendReceipt:
         """Send through the dispatcher and return an observable result.
@@ -260,10 +288,11 @@ class ManagedMessageTransport(Generic[MessageT]):
             receipt._fail(classified)
             return receipt
         with self._state_lock:
-            self._last_successful_tx_s = self._monotonic()
             self._tx_frames += 1
             self._tx_bytes += data_size
-            self._consecutive_errors = 0
+            if token is self._active_token and self._state is TransportState.OPEN:
+                self._last_successful_tx_s = self._monotonic()
+                self._consecutive_errors = 0
         receipt._dispatch()
         return receipt
 

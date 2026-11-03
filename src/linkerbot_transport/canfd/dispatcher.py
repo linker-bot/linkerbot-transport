@@ -148,11 +148,16 @@ class CANFDMessageDispatcher:
         except BaseException as error:
             try:
                 CANFDMessageDispatcher.stop(self)
-            except BaseException:
+            except BaseException as cleanup_error:
                 self._logger.exception(
                     "CAN FD startup rollback failed; cleanup must retry"
                 )
                 setattr(error, "_failed_dispatcher", self)
+                if isinstance(error, Exception) and not isinstance(
+                    cleanup_error, Exception
+                ):
+                    setattr(cleanup_error, "_failed_dispatcher", self)
+                    raise cleanup_error from error
             raise
 
     @property

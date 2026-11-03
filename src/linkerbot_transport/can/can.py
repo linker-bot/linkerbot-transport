@@ -23,6 +23,7 @@ from linkerbot_transport.errors import (
     ErrorCode,
     LinkerbotError,
     QueueFullError,
+    TimeoutError,
     TransportError,
     ValidationError,
 )
@@ -159,13 +160,18 @@ class CANMessageDispatcher:
             try:
                 # Do not dispatch to a subclass's partially initialized stop().
                 CANMessageDispatcher.stop(self)
-            except BaseException:
+            except BaseException as cleanup_error:
                 self._logger.exception(
                     "CAN startup rollback failed; cleanup must retry"
                 )
                 # ManagedMessageTransport can retain this otherwise unreturned
                 # object. Preserve the original exception, including Ctrl+C.
                 setattr(error, "_failed_dispatcher", self)
+                if isinstance(error, Exception) and not isinstance(
+                    cleanup_error, Exception
+                ):
+                    setattr(cleanup_error, "_failed_dispatcher", self)
+                    raise cleanup_error from error
             raise
 
     @property
@@ -208,6 +214,14 @@ class CANMessageDispatcher:
         while self._is_running():
             try:
                 msg = self._bus.recv(timeout=0.01)
+                if msg is not None and msg.is_error_frame:
+                    raise TransportError(
+                        "CAN receive error frame: "
+                        f"ID=0x{msg.arbitration_id:x}, "
+                        f"is_extended_id={msg.is_extended_id}, "
+                        f"is_error_frame={msg.is_error_frame}, "
+                        f"timestamp={msg.timestamp}, data={bytes(msg.data).hex()}"
+                    )
                 consecutive_errors = 0
                 if not msg:
                     continue
@@ -311,13 +325,11 @@ class CANMessageDispatcher:
                 state.mark_dispatched()
                 state.marked = True
             return SendReceipt.completed()
+        if self._send_thread.ident is None:
+            self._ensure_send_worker()
         receipt = SendReceipt()
         with self._error_lock:
             self._raise_if_cannot_send_locked()
-            # High-level transports use send_now exclusively. Start the legacy
-            # queue worker only if a caller actually chooses asynchronous send.
-            if self._send_thread.ident is None:
-                self._send_thread.start()
             self._receipts.register(receipt)
             try:
                 self._send_queue.put_nowait(_QueuedSend(msg, receipt))
@@ -328,6 +340,32 @@ class CANMessageDispatcher:
                 self._receipts.discard(receipt)
                 raise
         return receipt
+
+    def _ensure_send_worker(self) -> None:
+        failure: Exception | None = None
+        try:
+            with self._error_lock:
+                self._raise_if_cannot_send_locked()
+                if self._send_thread.ident is None:
+                    try:
+                        self._send_thread.start()
+                    except BaseException as error:
+                        # A process interrupt can arrive after OS thread creation
+                        # but before ident is set. Require a fresh dispatcher,
+                        # rather than starting the same uncertain Thread twice.
+                        failure = _send_error(error, "CAN send worker startup failed")
+                        self._set_bus_error_locked(failure)
+                        raise
+        except BaseException as error:
+            if failure is not None:
+                try:
+                    self._notify_bus_error(failure)
+                except BaseException as notification_error:
+                    if isinstance(error, Exception) and not isinstance(
+                        notification_error, Exception
+                    ):
+                        raise notification_error from error
+            raise
 
     def send_now(self, msg: can.Message) -> None:
         """Send one frame synchronously and return only after backend success.
@@ -432,6 +470,8 @@ class CANMessageDispatcher:
 
         running_threads = self._join_worker_threads(current)
         transmit_idle = self._wait_for_transmit_idle()
+        if shutdown_error is not None:
+            raise shutdown_error
         if running_threads:
             names = ", ".join(thread.name for thread in running_threads)
             raise RuntimeError(
@@ -439,8 +479,6 @@ class CANMessageDispatcher:
             )
         if not transmit_idle:
             raise RuntimeError("CAN transmit did not stop after bus shutdown")
-        if shutdown_error is not None:
-            raise shutdown_error
 
     def _is_running(self) -> bool:
         with self._error_lock:
@@ -453,7 +491,12 @@ class CANMessageDispatcher:
             raise RuntimeError("Cannot send on a stopped CANMessageDispatcher")
 
     def _shutdown_bus(self) -> LinkerbotError | None:
-        with self._shutdown_lock:
+        if not self._shutdown_lock.acquire(timeout=THREAD_JOIN_TIMEOUT_S):
+            return TimeoutError(
+                "CAN bus shutdown timed out waiting for another shutdown attempt; "
+                "cleanup ownership retained, retry stop()"
+            )
+        try:
             if self._shutdown_complete:
                 return None
             try:
@@ -465,6 +508,8 @@ class CANMessageDispatcher:
             self._shutdown_complete = True
             self._channel_claim.release()
             return None
+        finally:
+            self._shutdown_lock.release()
 
     def _shutdown_bus_after_transmit_drain(self) -> LinkerbotError | None:
         transmit_idle = self._transmit_lock.acquire(timeout=THREAD_JOIN_TIMEOUT_S)
