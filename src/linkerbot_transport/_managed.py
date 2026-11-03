@@ -241,13 +241,22 @@ class ManagedMessageTransport(Generic[MessageT]):
         with self._state_lock:
             dispatcher = self._require_open_locked()
             generation = self._generation
+            token = self._active_token
         data_size = self._measure_data_size(message)
         receipt = SendReceipt(generation=generation, monotonic=self._monotonic)
         receipt._claim()
         try:
             dispatcher.send_now(message)
         except Exception as error:
-            classified = self._record_error(error, faulted=False)
+            with self._state_lock:
+                # The dispatcher may have already reported this terminal send
+                # failure, or its callback may have closed/recovered the owner.
+                # Do not count the fault twice or write an old error into a
+                # replacement generation; the receipt still keeps its cause.
+                if token is self._active_token and self._state is TransportState.OPEN:
+                    classified = self._record_error(error, faulted=False)
+                else:
+                    classified = normalize_error(error)
             receipt._fail(classified)
             return receipt
         with self._state_lock:

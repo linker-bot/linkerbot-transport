@@ -11,6 +11,7 @@ from pathlib import Path
 
 from linkerbot_transport.errors import (
     ClosedError,
+    ErrorCode,
     LinkerbotError,
     QueueFullError,
     TimeoutError,
@@ -133,6 +134,7 @@ class CANFDMessageDispatcher:
         self._close_lock = threading.Lock()
         self._interface_closed = False
         self._transmit_lock = threading.Lock()
+        self._consecutive_send_errors = 0
         self._immediate_dispatch = threading.local()
         self._recv_thread = threading.Thread(
             target=self._recv_loop, daemon=True, name="CANFDMessageDispatcher.recv_loop"
@@ -160,11 +162,19 @@ class CANFDMessageDispatcher:
 
     def _handle_bus_error(self, error: Exception) -> None:
         with self._error_lock:
-            if self._error_reported:
+            if not self._set_bus_error_locked(error):
                 return
-            self._error_reported = True
-            self._running = False
-            self._bus_error = error
+        self._notify_bus_error(error)
+
+    def _set_bus_error_locked(self, error: Exception) -> bool:
+        if self._error_reported:
+            return False
+        self._error_reported = True
+        self._running = False
+        self._bus_error = error
+        return True
+
+    def _notify_bus_error(self, error: Exception) -> None:
         self._receipts.fail_all(_send_error(error, "CANFD bus unavailable"))
         self._logger.error(f"CANFD bus fatal error, stopping dispatcher: {error}")
         if self._on_bus_error is not None:
@@ -287,20 +297,17 @@ class CANFDMessageDispatcher:
                         break
             try:
                 if send_batch is not None and len(batch) > 1:
-                    with self._transmit_lock:
-                        with self._error_lock:
-                            if not self._running:
-                                return
-                        send_batch([queued.message for queued in batch])
+                    self._transmit(
+                        lambda: send_batch([queued.message for queued in batch]),
+                        "CANFD background send failed",
+                    )
                 else:
                     # Either backend lacks batch support, or only one frame
                     # was ready — both paths fall through to per-frame send.
-                    with self._transmit_lock:
-                        with self._error_lock:
-                            if not self._running:
-                                return
-                        for queued in batch:
-                            self._interface.send(queued.message)
+                    self._transmit(
+                        lambda: self._interface.send(first.message),
+                        "CANFD background send failed",
+                    )
                 consecutive_errors = 0
                 for queued in batch:
                     self._receipts.succeed(queued.receipt)
@@ -317,20 +324,8 @@ class CANFDMessageDispatcher:
                 if not self._is_running():
                     return
                 consecutive_errors += 1
-                if consecutive_errors >= self._max_consecutive_errors:
-                    self._logger.error(
-                        "CANFD send failed after %d consecutive errors: %s",
-                        consecutive_errors,
-                        error,
-                    )
-                    self._handle_bus_error(error)
-                    return
-                self._logger.warning(
-                    "CANFD send error (%d/%d): %s",
-                    consecutive_errors,
-                    self._max_consecutive_errors,
-                    error,
-                )
+                # This local count controls queue backoff only. The failure
+                # threshold is shared with synchronous sends in _transmit.
                 time.sleep(_error_backoff_s(consecutive_errors))
 
     def send(self, message: CANFDMessage) -> CANFDSendReceipt:
@@ -374,17 +369,41 @@ class CANFDMessageDispatcher:
 
     def send_now(self, message: CANFDMessage) -> None:
         """Synchronously send a frame for lifecycle-aware command scheduling."""
-        with self._transmit_lock:
-            with self._error_lock:
-                self._raise_if_cannot_send_locked()
-            try:
-                self._interface.send(message)
-            except LinkerbotError:
-                raise
-            except Exception as error:
-                raise TransportError(
-                    f"CANFD send failed: {error}", cause=error
-                ) from error
+        self._transmit(lambda: self._interface.send(message), "CANFD send failed")
+
+    def _transmit(self, send: Callable[[], None], operation: str) -> None:
+        fatal_error = None
+        try:
+            with self._transmit_lock:
+                with self._error_lock:
+                    self._raise_if_cannot_send_locked()
+                try:
+                    send()
+                except Exception as error:
+                    classified = _send_error(error, operation)
+                    if classified.code in (ErrorCode.TRANSPORT, ErrorCode.TIMEOUT):
+                        self._consecutive_send_errors += 1
+                        self._logger.warning(
+                            "CANFD send error (%d/%d): %s",
+                            self._consecutive_send_errors,
+                            self._max_consecutive_errors,
+                            classified,
+                        )
+                        if (
+                            self._consecutive_send_errors
+                            >= self._max_consecutive_errors
+                        ):
+                            with self._error_lock:
+                                if self._set_bus_error_locked(classified):
+                                    fatal_error = classified
+                    if classified is error:
+                        raise
+                    raise classified from error
+                else:
+                    self._consecutive_send_errors = 0
+        finally:
+            if fatal_error is not None:
+                self._notify_bus_error(fatal_error)
 
     @contextmanager
     def immediate_dispatch(
@@ -543,4 +562,6 @@ def _completed_receipt() -> CANFDSendReceipt:
 def _send_error(error: BaseException, operation: str) -> LinkerbotError:
     if isinstance(error, LinkerbotError):
         return error
+    if isinstance(error, (ValueError, TypeError)):
+        return ValidationError(f"{operation}: {error}", cause=error)
     return TransportError(f"{operation}: {error}", cause=error)

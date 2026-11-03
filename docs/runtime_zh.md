@@ -82,6 +82,19 @@ DLC 选择的数据字段长度计算，不包含仲裁、CRC、位填充和帧�
 直接使用 `ReceiveRouter` 时，`abort(error, generation=n)` 只终止匹配代次；省略
 `generation` 仍会无条件终止当前路由。
 
+`max_consecutive_errors` 分别约束接收和发送方向。经典 CAN 和 CAN FD 的同步发送
+（`transport.send()` / `send_now()`）、队列发送共用发送方向的连续物理错误计数；
+原生批量发送按一次后端调用计数。成功发送会清零，接收成功、队列空闲和参数校验失败
+既不增加也不清零发送方向的计数。`TransportError` / `TimeoutError` 计入阈值；
+`ValidationError` 等非物理错误仅报告给当前调用方。后端原始 `ValueError` / `TypeError`
+映射为 `ValidationError`，已有 SDK 异常保持类型和原始原因，进程中断立即传播。
+
+达到阈值后，dispatcher 拒绝新的发送、使未完成的队列回执失败，并在发送锁之外通知一次
+总线故障；Transport 转为 `FAULTED`，接收路由中止，需显式恢复后重新注册路由。
+恢复不重放失败命令。健康快照中的 `consecutive_errors` 是最近活动的连续错误统计，
+接收成功也可能将其清零；它不等同于独立的发送方向阈值计数。同一次终止发送故障不会
+因回调和回执传播而重复计入健康统计，旧发送的迟到异常也不会写入恢复后的新代次。
+
 ## 发送回执
 
 `transport.send()` 返回 `SendReceipt`。完成表示物理后端已接收帧，不表示设备已执行：

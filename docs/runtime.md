@@ -108,6 +108,25 @@ before recovery started. Standalone `ReceiveRouter` callers can use
 `abort(error, generation=n)` to terminate only the matching generation; omitting
 `generation` retains unconditional termination of the current routes.
 
+`max_consecutive_errors` applies separately to receive and send operations.
+Classic CAN and CAN FD share one transmit failure streak across synchronous
+sends (`transport.send()` / `send_now()`) and queued sends. A native batch counts
+as one backend call. A successful send resets this streak; successful receives,
+an idle queue, and validation failures neither increment nor reset it.
+`TransportError` and `TimeoutError` count toward the limit; non-I/O SDK errors,
+such as `ValidationError`, are returned only to the affected caller. Raw backend
+`ValueError` and `TypeError` become `ValidationError`; existing SDK exceptions
+retain their types and causes, and process interrupts propagate immediately.
+
+At the limit, the dispatcher rejects new sends, fails pending queued receipts,
+and reports the bus fault once after releasing the transmit lock. The transport
+becomes `FAULTED` and aborts its receive routes. Recover explicitly and register
+routes again; failed commands are never replayed. The health snapshot's
+`consecutive_errors` tracks recent activity and may also reset on a successful
+receive, so it is distinct from the transmit failure streak. A terminal send
+fault is not counted twice through its callback and receipt, and a late error
+from an old send cannot update a recovered generation.
+
 ## Send receipts
 
 `transport.send()` returns a `SendReceipt`. Completion means that the physical

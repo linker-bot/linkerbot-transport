@@ -20,6 +20,7 @@ from linkerbot_transport._python_can import (
 )
 from linkerbot_transport.errors import (
     ClosedError,
+    ErrorCode,
     LinkerbotError,
     QueueFullError,
     TransportError,
@@ -123,6 +124,7 @@ class CANMessageDispatcher:
         self._shutdown_lock = threading.Lock()
         self._shutdown_complete = False
         self._transmit_lock = threading.Lock()
+        self._consecutive_send_errors = 0
         self._immediate_dispatch = threading.local()
         self._recv_thread: threading.Thread = threading.Thread(
             target=self._recv_loop, daemon=True, name="CANMessageDispatcher.recv_loop"
@@ -174,11 +176,19 @@ class CANMessageDispatcher:
     def _handle_bus_error(self, error: Exception) -> None:
         """Handle a fatal bus error by stopping the dispatcher and notifying."""
         with self._error_lock:
-            if self._error_reported:
+            if not self._set_bus_error_locked(error):
                 return
-            self._error_reported = True
-            self._running = False
-            self._bus_error = error
+        self._notify_bus_error(error)
+
+    def _set_bus_error_locked(self, error: Exception) -> bool:
+        if self._error_reported:
+            return False
+        self._error_reported = True
+        self._running = False
+        self._bus_error = error
+        return True
+
+    def _notify_bus_error(self, error: Exception) -> None:
         self._receipts.fail_all(_send_error(error, "CAN bus unavailable"))
         self._logger.error("CAN bus fatal error, stopping dispatcher: %s", error)
         if self._on_bus_error is not None:
@@ -254,7 +264,6 @@ class CANMessageDispatcher:
         Dequeues messages from the send queue and transmits them at a fixed
         interval of 300 us to avoid flooding the CAN bus.
         """
-        consecutive_errors = 0
         while self._is_running():
             try:
                 queued = self._send_queue.get(timeout=0.01)
@@ -262,12 +271,10 @@ class CANMessageDispatcher:
                 continue
             try:
                 deadline = time.monotonic() + self.SEND_INTERVAL_S
-                with self._transmit_lock:
-                    with self._error_lock:
-                        if not self._running:
-                            return
-                    self._bus.send(queued.message, timeout=self.SEND_TIMEOUT_S)
-                consecutive_errors = 0
+                self._transmit(
+                    lambda: self._bus.send(queued.message, timeout=self.SEND_TIMEOUT_S),
+                    "CAN background send failed",
+                )
                 self._receipts.succeed(queued.receipt)
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
@@ -276,16 +283,6 @@ class CANMessageDispatcher:
                 send_error = _send_error(error, "CAN background send failed")
                 self._receipts.fail(queued.receipt, send_error)
                 if not self._is_running():
-                    return
-                consecutive_errors += 1
-                self._logger.warning(
-                    "CAN send error (%d/%d): %s",
-                    consecutive_errors,
-                    self._max_consecutive_errors,
-                    error,
-                )
-                if consecutive_errors >= self._max_consecutive_errors:
-                    self._handle_bus_error(error)
                     return
 
     def send(self, msg: can.Message) -> SendReceipt:
@@ -339,17 +336,45 @@ class CANMessageDispatcher:
         an actual transport call rather than insertion into the asynchronous
         worker queue.
         """
-        with self._transmit_lock:
-            with self._error_lock:
-                self._raise_if_cannot_send_locked()
-            try:
-                self._bus.send(msg, timeout=self.SEND_TIMEOUT_S)
-            except LinkerbotError:
-                raise
-            except Exception as error:
-                raise TransportError(
-                    f"CAN send failed: {error}", cause=error
-                ) from error
+        self._transmit(
+            lambda: self._bus.send(msg, timeout=self.SEND_TIMEOUT_S), "CAN send failed"
+        )
+
+    def _transmit(self, send: Callable[[], None], operation: str) -> None:
+        fatal_error = None
+        try:
+            with self._transmit_lock:
+                with self._error_lock:
+                    self._raise_if_cannot_send_locked()
+                try:
+                    send()
+                except Exception as error:
+                    classified = _send_error(error, operation)
+                    if classified.code in (ErrorCode.TRANSPORT, ErrorCode.TIMEOUT):
+                        self._consecutive_send_errors += 1
+                        self._logger.warning(
+                            "CAN send error (%d/%d): %s",
+                            self._consecutive_send_errors,
+                            self._max_consecutive_errors,
+                            classified,
+                        )
+                        if (
+                            self._consecutive_send_errors
+                            >= self._max_consecutive_errors
+                        ):
+                            with self._error_lock:
+                                if self._set_bus_error_locked(classified):
+                                    fatal_error = classified
+                    if classified is error:
+                        raise
+                    raise classified from error
+                else:
+                    self._consecutive_send_errors = 0
+        finally:
+            # Latch failure before another sender can enter, then notify only
+            # after releasing the transmit lock: callbacks may stop/recover.
+            if fatal_error is not None:
+                self._notify_bus_error(fatal_error)
 
     @contextmanager
     def immediate_dispatch(
@@ -496,4 +521,6 @@ def _error_backoff_s(consecutive_errors: int) -> float:
 def _send_error(error: BaseException, operation: str) -> LinkerbotError:
     if isinstance(error, LinkerbotError):
         return error
+    if isinstance(error, (ValueError, TypeError)):
+        return ValidationError(f"{operation}: {error}", cause=error)
     return TransportError(f"{operation}: {error}", cause=error)
