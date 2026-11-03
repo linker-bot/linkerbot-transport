@@ -21,7 +21,7 @@ from .errors import (
     ValidationError,
     normalize_error,
 )
-from .receipts import BatchSendReceipt, SendOutcome, SendReceipt
+from .receipts import BatchSendReceipt, SendOutcome, SendReceipt, _ReceiptTracker
 
 MessageT = TypeVar("MessageT")
 
@@ -172,6 +172,7 @@ class TransmitArbiter(Generic[MessageT]):
         self._monotonic = monotonic
         self._mode = mode
         self._condition = threading.Condition(threading.RLock())
+        self._cleanup_receipts = _ReceiptTracker()
         self._latest: dict[tuple[Hashable, Hashable], _PendingSend[MessageT]] = {}
         self._fifo: dict[Hashable, deque[_PendingSend[MessageT]]] = defaultdict(deque)
         self._fifo_size = 0
@@ -184,9 +185,11 @@ class TransmitArbiter(Generic[MessageT]):
         self._service_sequence = 0
         self._last_served: dict[Hashable, int] = {}
         self._accepted = 0
-        self._dispatched = 0
         self._superseded = 0
-        self._failed = 0
+        # Dispatched, failed and the last accounted job sequence are committed
+        # together, so a process interrupt cannot separate counting from its
+        # cleanup marker. Keep only the sequence, never an idle endpoint owner.
+        self._completion_counts = (0, 0, 0)
         self._rejected_full = 0
         self._expired = 0
         self._rejected_stale = 0
@@ -206,6 +209,10 @@ class TransmitArbiter(Generic[MessageT]):
                 raise DeviceNotReadyError("transmit arbiter is still closing")
             if self._draining_thread_id is not None:
                 raise DeviceNotReadyError("transmit arbiter is still draining")
+            if self._cleanup_receipts.has_pending():
+                raise DeviceNotReadyError(
+                    "transmit arbiter has interrupted receipt cleanup; retry close()"
+                )
             self._generation = generation
             self._service_sequence = 0
             self._last_served.clear()
@@ -278,18 +285,18 @@ class TransmitArbiter(Generic[MessageT]):
         failure = normalize_error(error)
 
         with self._condition:
-            pending = self._take_endpoint_pending_locked(endpoint_id)
-            self._failed += len(pending)
+            pending = self._take_endpoint_pending_locked(endpoint_id, failure)
+            self._add_failed_locked(len(pending))
             self._condition.notify_all()
 
-        for job in pending:
-            job.receipt._fail(failure)
+        self._cleanup_receipts.fail_all(failure)
 
         deadline = self._monotonic() + timeout_s
         with self._condition:
             while (
                 self._in_flight is not None
                 and self._in_flight.options.endpoint_id == endpoint_id
+                and not self._in_flight.receipt.done()
             ):
                 remaining = deadline - self._monotonic()
                 if remaining <= 0:
@@ -424,6 +431,9 @@ class TransmitArbiter(Generic[MessageT]):
         return immediately because that owner also observes work admitted while
         it is active. Worker mode already has a permanent owner, so calling this
         method there is a configuration error.
+
+        Process interrupts stop admission, fail the unsent work and propagate
+        to the caller. Already dispatched batch frames are never replayed.
         """
 
         if self._mode is not TransmitMode.CALLER:
@@ -545,6 +555,9 @@ class TransmitArbiter(Generic[MessageT]):
         with self._condition:
             oldest = self._oldest_accepted_locked()
             worker = self._worker
+            in_flight = self._in_flight
+            if in_flight is not None and in_flight.receipt.done():
+                in_flight = None
             running = self._accepting and (
                 self._mode is TransmitMode.CALLER
                 or (worker is not None and worker.is_alive())
@@ -554,20 +567,18 @@ class TransmitArbiter(Generic[MessageT]):
                 generation=self._generation,
                 pending_latest=len(self._latest),
                 pending_fifo=self._fifo_size,
-                in_flight=self._in_flight is not None,
+                in_flight=in_flight is not None,
                 accepted=self._accepted,
-                dispatched=self._dispatched,
+                dispatched=self._completion_counts[0],
                 superseded=self._superseded,
-                failed=self._failed,
+                failed=self._completion_counts[1],
                 rejected_full=self._rejected_full,
                 expired=self._expired,
                 rejected_stale=self._rejected_stale,
                 oldest_pending_age_s=(
                     None if oldest is None else max(0.0, self._monotonic() - oldest)
                 ),
-                in_flight_frames=(
-                    0 if self._in_flight is None else self._in_flight.frame_count
-                ),
+                in_flight_frames=(0 if in_flight is None else in_flight.frame_count),
             )
 
     def _stop(self, error: BaseException) -> None:
@@ -578,16 +589,17 @@ class TransmitArbiter(Generic[MessageT]):
                 not self._accepting
                 and (worker is None or not worker.is_alive())
                 and draining_thread_id is None
+                and not self._has_pending_locked()
+                and not self._cleanup_receipts.has_pending()
             ):
                 self._worker = None
                 return
             self._accepting = False
-            pending = self._take_all_pending_locked()
-            self._failed += len(pending)
+            pending = self._take_all_pending_locked(error)
+            self._add_failed_locked(len(pending))
             self._condition.notify_all()
 
-        for job in pending:
-            job.receipt._fail(error)
+        self._cleanup_receipts.fail_all(error)
 
         if self._mode is TransmitMode.CALLER:
             if draining_thread_id == threading.get_ident():
@@ -629,25 +641,33 @@ class TransmitArbiter(Generic[MessageT]):
         except BaseException as error:  # noqa: BLE001 - worker boundary must clean up
             unexpected = error
         finally:
-            with self._condition:
-                if unexpected is not None:
-                    self._accepting = False
-                    pending = self._take_all_pending_locked()
-                    orphaned = self._in_flight
-                    self._in_flight = None
-                    failed_count = len(pending)
-                    if orphaned is not None and not orphaned.receipt.done():
-                        failed_count += 1
-                    self._failed += failed_count
-                self._condition.notify_all()
             if unexpected is not None:
                 failure = TransportError(
                     f"transmit arbiter worker failed: {unexpected}", cause=unexpected
                 )
-                for job in pending:
-                    job.receipt._fail(failure)
-                if orphaned is not None:
-                    orphaned.receipt._fail(failure)
+            with self._condition:
+                if unexpected is not None:
+                    self._accepting = False
+                    pending = self._take_all_pending_locked(failure)
+                    orphaned = self._in_flight
+                    if orphaned is not None:
+                        self._cleanup_receipts.register_failed(
+                            orphaned.receipt, failure
+                        )
+                    self._in_flight = None
+                    failed_count = len(pending)
+                    if (
+                        orphaned is not None
+                        and not orphaned.receipt.done()
+                        and orphaned.sequence != self._completion_counts[2]
+                    ):
+                        failed_count += 1
+                    self._add_failed_locked(failed_count)
+                self._condition.notify_all()
+            if unexpected is not None:
+                # The worker failure is already observable in these receipts.
+                # A cleanup callback cannot replace it or orphan the suffix.
+                self._fail_detached(failure)
 
     def _drain_on_caller(self, current_thread_id: int) -> None:
         """Drain cooperatively without adding another persistent I/O thread."""
@@ -663,25 +683,41 @@ class TransmitArbiter(Generic[MessageT]):
                     job = self._claim_next_locked()
                 self._dispatch_claimed(job)
         except BaseException as error:  # noqa: BLE001 - scheduler boundary cleanup
-            with self._condition:
-                self._accepting = False
-                pending = self._take_all_pending_locked()
-                orphaned = self._in_flight
-                self._in_flight = None
-                failed_count = len(pending)
-                if orphaned is not None and not orphaned.receipt.done():
-                    failed_count += 1
-                self._failed += failed_count
-                if self._draining_thread_id == current_thread_id:
-                    self._draining_thread_id = None
-                self._condition.notify_all()
             failure = TransportError(
                 f"transmit arbiter caller failed: {error}", cause=error
             )
-            for job in pending:
-                job.receipt._fail(failure)
-            if orphaned is not None:
-                orphaned.receipt._fail(failure)
+            with self._condition:
+                self._accepting = False
+                pending = self._take_all_pending_locked(failure)
+                orphaned = self._in_flight
+                if orphaned is not None:
+                    self._cleanup_receipts.register_failed(orphaned.receipt, failure)
+                self._in_flight = None
+                failed_count = len(pending)
+                if (
+                    orphaned is not None
+                    and not orphaned.receipt.done()
+                    and orphaned.sequence != self._completion_counts[2]
+                ):
+                    failed_count += 1
+                self._add_failed_locked(failed_count)
+                if self._draining_thread_id == current_thread_id:
+                    self._draining_thread_id = None
+                self._condition.notify_all()
+            callback_error = self._fail_detached(failure)
+            if not isinstance(error, Exception):
+                raise
+            if callback_error is not None:
+                raise callback_error from error
+
+    def _fail_detached(self, error: BaseException) -> BaseException | None:
+        try:
+            self._cleanup_receipts.fail_all(error)
+        except BaseException as publication_error:
+            # The tracker retains any receipt interrupted before it became
+            # terminal; close() can retry without replacing its recorded cause.
+            return publication_error
+        return None
 
     def _dispatch_claimed(self, job: _PendingSend[MessageT]) -> None:
         failure: BaseException | None = None
@@ -710,24 +746,41 @@ class TransmitArbiter(Generic[MessageT]):
                 if isinstance(job.receipt, BatchSendReceipt):
                     job.receipt._frame_dispatched()
             dispatched = True
-        except BaseException as error:  # noqa: BLE001 - receipt owns worker errors
+        except Exception as error:
             failure = normalize_error(error)
 
-        if dispatched:
-            job.receipt._dispatch()
-        else:
-            if failure is None:
-                failure = TransportError("send failed without an error")
-            job.receipt._fail(failure)
-
+        # Record physical completion before synchronous receipt callbacks.
+        # Retain the job until its receipt is terminal, so an interrupt during
+        # publication still leaves the outer cleanup an owner for the receipt.
         with self._condition:
-            if self._in_flight is job:
-                self._in_flight = None
-            if dispatched:
-                self._dispatched += 1
-            else:
-                self._failed += 1
+            sent_count, failed_count, _ = self._completion_counts
+            self._completion_counts = (
+                sent_count + int(dispatched),
+                failed_count + int(not dispatched),
+                job.sequence,
+            )
             self._condition.notify_all()
+
+        try:
+            if dispatched:
+                job.receipt._dispatch()
+            else:
+                if failure is None:
+                    failure = TransportError("send failed without an error")
+                job.receipt._fail(failure)
+        finally:
+            # If publication itself was interrupted before becoming terminal,
+            # leave ownership to _run() / _drain_on_caller() cleanup.
+            with self._condition:
+                if job.receipt.done():
+                    if self._in_flight is job:
+                        self._in_flight = None
+                    self._forget_idle_endpoint_locked(job.options.endpoint_id)
+                self._condition.notify_all()
+
+    def _add_failed_locked(self, count: int) -> None:
+        sent_count, failed_count, sequence = self._completion_counts
+        self._completion_counts = (sent_count, failed_count + count, sequence)
 
     def _claim_next_locked(self) -> _PendingSend[MessageT]:
         now = self._monotonic()
@@ -735,6 +788,9 @@ class TransmitArbiter(Generic[MessageT]):
         candidates.extend(queue[0] for queue in self._fifo.values() if queue)
         job = min(candidates, key=lambda candidate: self._rank(candidate, now))
 
+        # Transfer cleanup ownership before removing the job from its queue.
+        # An interrupt during removal must leave the receipt reachable.
+        self._in_flight = job
         options = job.options
         if options.policy is SendPolicy.LATEST:
             key = (options.endpoint_id, options.command_family)
@@ -752,7 +808,6 @@ class TransmitArbiter(Generic[MessageT]):
             raise RuntimeError("pending send completed before transport claim")
         self._service_sequence += 1
         self._last_served[options.endpoint_id] = self._service_sequence
-        self._in_flight = job
         return job
 
     def _rank(self, job: _PendingSend[MessageT], now: float) -> tuple[float, ...]:
@@ -770,29 +825,53 @@ class TransmitArbiter(Generic[MessageT]):
     def _oldest_accepted_locked(self) -> float | None:
         heads = list(self._latest.values())
         heads.extend(queue[0] for queue in self._fifo.values() if queue)
-        if self._in_flight is not None:
+        if self._in_flight is not None and not self._in_flight.receipt.done():
             heads.append(self._in_flight)
         return min((job.receipt.accepted_at_s for job in heads), default=None)
 
-    def _take_all_pending_locked(self) -> tuple[_PendingSend[MessageT], ...]:
-        pending = list(self._latest.values())
-        self._latest.clear()
+    def _take_all_pending_locked(
+        self, error: BaseException
+    ) -> tuple[_PendingSend[MessageT], ...]:
+        pending = [job for job in self._latest.values() if job is not self._in_flight]
         for queue in self._fifo.values():
-            pending.extend(queue)
+            pending.extend(job for job in queue if job is not self._in_flight)
+        for job in pending:
+            self._cleanup_receipts.register_failed(job.receipt, error)
+        self._latest.clear()
         self._fifo.clear()
         self._fifo_size = 0
+        self._last_served.clear()
         return tuple(pending)
 
     def _take_endpoint_pending_locked(
-        self, endpoint_id: Hashable
+        self, endpoint_id: Hashable, error: BaseException
     ) -> tuple[_PendingSend[MessageT], ...]:
         latest_keys = tuple(key for key in self._latest if key[0] == endpoint_id)
-        pending = [self._latest.pop(key) for key in latest_keys]
-        fifo = self._fifo.pop(endpoint_id, None)
+        pending = [self._latest[key] for key in latest_keys]
+        fifo = self._fifo.get(endpoint_id)
         if fifo is not None:
             pending.extend(fifo)
+        for job in pending:
+            self._cleanup_receipts.register_failed(job.receipt, error)
+        for key in latest_keys:
+            del self._latest[key]
+        if fifo is not None:
+            self._fifo.pop(endpoint_id)
             self._fifo_size -= sum(job.frame_count for job in fifo)
+        self._forget_idle_endpoint_locked(endpoint_id)
         return tuple(pending)
+
+    def _forget_idle_endpoint_locked(self, endpoint_id: Hashable) -> None:
+        if endpoint_id in self._fifo:
+            return
+        if any(key[0] == endpoint_id for key in self._latest):
+            return
+        if (
+            self._in_flight is not None
+            and self._in_flight.options.endpoint_id == endpoint_id
+        ):
+            return
+        self._last_served.pop(endpoint_id, None)
 
 
 def _validate_hashable(value: Hashable, name: str) -> None:

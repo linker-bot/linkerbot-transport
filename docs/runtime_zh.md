@@ -117,6 +117,16 @@ except TransportError:
 `SendOutcome.SUPERSEDED`；物理失败为 `SendOutcome.FAILED` 并抛出稳定传输异常。停止
 Transport 会使未完成回执失败，控制帧不会自动重试或重放。
 
+低层 CAN FD 队列在发布首个完成回调前，先提交整批已确认的物理发送结果；回调停止
+dispatcher 不能把同批其他已成功帧改成失败。发布中断时保留结果与清理责任。
+这不代表短发送或失败批次可以安全重试：其物理结果仍可能部分成功或未知。清理会在完成
+回调中断时继续终结已脱离队列的整组回执，caller 原始进程中断保持优先；停止回调重入
+不会递归发布剩余队列。
+
+发送清理会在任务脱离队列前绑定回执的失败原因；嵌套或并发取消不同 endpoint 时，各自的
+原因保持独立。若发布在回执终结前被中断，可重试 `close()` 完成；清理未结束时拒绝打开
+新代次。清理回调不能替换原始进程中断，也不能使剩余已移出队列的回执失去清理责任人。
+
 ## TransmitArbiter
 
 多个设备或命令族共用 Transport 时使用 `TransmitArbiter` 作为单写入者。连续控制命令按
@@ -145,6 +155,8 @@ finally:
 `deadline_at_s` 是绝对单调时钟截止时间。`replace_latest_if_pending()` 只替换尚未领取的
 目标，目标已在途时返回 `None`。arbiter 健康状态为零 I/O 快照，包含 pending、accepted、
 dispatched、superseded、failed 和容量拒绝计数。
+arbiter 在执行回执完成回调前提交发送结束与计数状态，回调可取消本端点而不等待自身。
+调度历史只保留仍有排队或在途任务的端点，持续活动端点的公平调度历史保持有效。
 
 已有 I/O actor 时使用 `TransmitMode.CALLER`，由该 actor 调用 `drain()`：
 
@@ -166,6 +178,9 @@ finally:
 批次；`deadline_at_s` 仅在发送第一帧前检查，不中断已开始的批次。
 物理 I/O 中止时通过 `BatchSendReceipt.sent_frames` 查看已发送前缀。准入原子不等于物理执行
 或设备确认原子。
+
+Caller 模式中的 `KeyboardInterrupt`、`SystemExit` 等进程中断会先停止受理、终结未发送
+回执，再原样传播给调用方；批次保留已成功发送的前缀。重新打开后不会重放被终止的命令。
 
 ## CAN FD 帧值
 

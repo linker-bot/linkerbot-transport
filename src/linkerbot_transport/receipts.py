@@ -222,42 +222,142 @@ class BatchSendReceipt(SendReceipt):
             self._sent_frames += 1
 
 
+_UNRESOLVED = object()
+
+
 class _ReceiptTracker:
     """Thread-safe ownership of receipts not yet completed by a send loop."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending: set[SendReceipt] = set()
+        # None means confirmed physical success. Keep resolutions reachable
+        # until publication finishes; one entry binds ownership and result.
+        self._pending: dict[SendReceipt, object] = {}
+        self._publishers: dict[SendReceipt, object] = {}
+        self._failure_publisher: object | None = None
 
     def register(self, receipt: SendReceipt) -> None:
         with self._lock:
-            self._pending.add(receipt)
+            self._pending.setdefault(receipt, _UNRESOLVED)
+
+    def register_failed(self, receipt: SendReceipt, error: BaseException) -> None:
+        """Take cleanup ownership and bind its cause before queue removal."""
+
+        with self._lock:
+            if self._pending.get(receipt, _UNRESOLVED) is _UNRESOLVED:
+                self._pending[receipt] = error
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._pending)
 
     def discard(self, receipt: SendReceipt) -> None:
         with self._lock:
-            self._pending.discard(receipt)
+            self._pending.pop(receipt, None)
 
     def succeed(self, receipt: SendReceipt) -> None:
-        if self._take(receipt):
-            receipt._dispatch()
+        self.succeed_many((receipt,))
+
+    def succeed_many(self, receipts: tuple[SendReceipt, ...]) -> None:
+        """Commit a physical batch before any synchronous completion callback."""
+
+        with self._lock:
+            self._resolve_locked(receipts, None)
+        self._publish_many(receipts)
 
     def fail(self, receipt: SendReceipt, error: BaseException) -> None:
-        if self._take(receipt):
-            receipt._fail(error)
+        with self._lock:
+            self._resolve_locked((receipt,), error)
+        self._publish_many((receipt,))
 
     def fail_all(self, error: BaseException) -> None:
-        with self._lock:
-            receipts = tuple(self._pending)
-            self._pending.clear()
-        for receipt in receipts:
-            receipt._fail(error)
+        publisher = object()
+        try:
+            with self._lock:
+                receipts = tuple(self._pending)
+                self._resolve_locked(receipts, error)
+                if self._failure_publisher is not None:
+                    return
+                # Reentrant stop callbacks leave publication to this owner,
+                # rather than recursively walking the entire remaining queue.
+                self._failure_publisher = publisher
+            attempted: set[SendReceipt] = set()
+            interrupted: BaseException | None = None
+            while receipts:
+                attempted.update(receipts)
+                try:
+                    self._publish_many(receipts)
+                except BaseException as publication_error:
+                    if interrupted is None:
+                        interrupted = publication_error
+                with self._lock:
+                    # A cancellation callback can detach another endpoint into
+                    # this owner. Drain new work iteratively, but never spin on
+                    # a receipt whose publication already failed this attempt.
+                    receipts = tuple(
+                        receipt
+                        for receipt, result in self._pending.items()
+                        if result is not _UNRESOLVED
+                        and receipt not in attempted
+                        and receipt not in self._publishers
+                    )
+                    if not receipts:
+                        # Release in the same critical section as the final
+                        # scan, so a new cancellation cannot hand off to an
+                        # owner that has already decided to exit.
+                        self._failure_publisher = None
+            if interrupted is not None:
+                raise interrupted
+        finally:
+            with self._lock:
+                if self._failure_publisher is publisher:
+                    self._failure_publisher = None
 
-    def _take(self, receipt: SendReceipt) -> bool:
-        with self._lock:
-            if receipt not in self._pending:
-                return False
-            self._pending.remove(receipt)
-            return True
+    def _resolve_locked(
+        self, receipts: tuple[SendReceipt, ...], error: BaseException | None
+    ) -> None:
+        # Build first, then commit with one dict update. No user callbacks run
+        # under the tracker lock, and already confirmed facts are immutable.
+        resolutions = {
+            receipt: error
+            for receipt in receipts
+            if self._pending.get(receipt) is _UNRESOLVED
+        }
+        self._pending.update(resolutions)
+
+    def _publish_many(self, receipts: tuple[SendReceipt, ...]) -> None:
+        interrupted: BaseException | None = None
+        for receipt in receipts:
+            try:
+                self._publish(receipt)
+            except BaseException as error:
+                # Finish the suffix even if publication/callback is interrupted.
+                # An unfinished receipt retains its resolution for a later stop.
+                if interrupted is None:
+                    interrupted = error
+        if interrupted is not None:
+            raise interrupted
+
+    def _publish(self, receipt: SendReceipt) -> None:
+        publisher = object()
+        try:
+            with self._lock:
+                error = self._pending.get(receipt, _UNRESOLVED)
+                if error is _UNRESOLVED or receipt in self._publishers:
+                    return
+                self._publishers[receipt] = publisher
+            if not receipt.done():
+                if error is None:
+                    receipt._dispatch()
+                else:
+                    assert isinstance(error, BaseException)
+                    receipt._fail(error)
+        finally:
+            with self._lock:
+                if self._publishers.get(receipt) is publisher:
+                    self._publishers.pop(receipt)
+                    if receipt.done():
+                        self._pending.pop(receipt, None)
 
 
 __all__ = ["BatchSendReceipt", "SendOutcome", "SendReceipt", "SendResult"]

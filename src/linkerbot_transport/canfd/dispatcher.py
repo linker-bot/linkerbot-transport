@@ -309,8 +309,7 @@ class CANFDMessageDispatcher:
                         "CANFD background send failed",
                     )
                 consecutive_errors = 0
-                for queued in batch:
-                    self._receipts.succeed(queued.receipt)
+                self._receipts.succeed_many(tuple(queued.receipt for queued in batch))
                 # Optional pacing; default 0 means rely entirely on the vendor
                 # USB stack. A previous version
                 # spun `while time.monotonic() < deadline: pass` here which

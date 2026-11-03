@@ -152,6 +152,22 @@ failure reports `SendOutcome.FAILED` and raises a stable transport exception.
 Stopping a transport fails outstanding receipts. Control frames are not retried
 or replayed automatically.
 
+The low-level CAN FD queue commits the entire confirmed physical batch before
+publishing its first completion callback. A callback that stops the dispatcher
+cannot turn another successful frame in that batch into a failed receipt.
+An interrupted publication retains its result and cleanup owner. This does not
+make a short or failed backend batch safe to retry: its physical outcome may
+still be partial or unknown. Cleanup publishes the entire detached receipt group
+even if a completion callback interrupts; an original caller process interrupt
+remains primary. Reentrant stop callbacks do not recursively publish the queue.
+
+Transmit cleanup records each detached receipt's failure before removing its job
+from the queue. Nested or concurrent endpoint cancellation keeps the original
+cause for each endpoint. If publication is interrupted before a receipt becomes
+terminal, retry `close()` to finish it; opening a new generation is rejected while
+that cleanup remains pending. Cleanup callbacks cannot replace an original
+process interrupt or leave the rest of the detached receipts without an owner.
+
 ## TransmitArbiter
 
 Use `TransmitArbiter` as the single writer when multiple devices or command
@@ -182,6 +198,10 @@ finally:
 replaces only an unclaimed target and returns `None` once the previous target is
 already in flight. Arbiter health is cache-only and reports pending, accepted,
 dispatched, superseded, failed and capacity-rejection counters.
+The arbiter publishes dispatch completion and counters before running receipt
+callbacks, so a completed receipt's callback can cancel its own endpoint without
+waiting for itself. Service history is retained only for endpoints with queued
+or in-flight work; continuously active endpoints keep their fairness history.
 
 For an actor that already owns the I/O loop, use `TransmitMode.CALLER` and call
 `drain()` from that actor:
@@ -208,6 +228,11 @@ batch that has already started.
 `BatchSendReceipt.sent_frames` reports the successful prefix if physical I/O
 stops the unsent suffix. Admission is atomic; physical execution and device
 acknowledgement are not.
+
+In caller mode, `KeyboardInterrupt`, `SystemExit` and other process interrupts
+stop admission and terminate unsent receipts before propagating to the caller.
+The batch receipt keeps its successfully dispatched prefix. Reopening starts a
+new generation without replaying abandoned commands.
 
 ## CAN FD frame values
 
