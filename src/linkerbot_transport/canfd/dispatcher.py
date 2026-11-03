@@ -13,6 +13,7 @@ from linkerbot_transport.errors import (
     ClosedError,
     LinkerbotError,
     QueueFullError,
+    TimeoutError,
     TransportError,
     ValidationError,
 )
@@ -418,7 +419,8 @@ class CANFDMessageDispatcher:
         2. Give both workers a bounded opportunity to exit normally.
         3. Boundedly drain synchronous transmit activity. If it becomes idle,
            close while holding the transmit lock; otherwise close the interface
-           without that lock so backend shutdown can interrupt pending I/O.
+           without that lock. Backends may interrupt pending I/O; the native
+           backend instead times out safely if its I/O cannot drain.
         4. Perform a second bounded worker join and drain synchronous sends.
 
         If ``stop()`` is invoked from inside a dispatcher-managed callback,
@@ -448,6 +450,10 @@ class CANFDMessageDispatcher:
         close_error = self._close_interface_after_transmit_drain()
         running_threads = self._join_worker_threads(current)
         transmit_idle = self._wait_for_transmit_idle()
+        # Preserve classified backend failures (especially a close timeout)
+        # instead of hiding them behind the still-running worker symptom.
+        if close_error is not None:
+            raise close_error
         if running_threads:
             names = ", ".join(thread.name for thread in running_threads)
             raise RuntimeError(
@@ -455,8 +461,6 @@ class CANFDMessageDispatcher:
             )
         if not transmit_idle:
             raise RuntimeError("CANFD transmit did not stop after interface close")
-        if close_error is not None:
-            raise close_error
 
     def _is_running(self) -> bool:
         with self._error_lock:
@@ -479,7 +483,12 @@ class CANFDMessageDispatcher:
         return running_threads
 
     def _close_interface(self) -> LinkerbotError | None:
-        with self._close_lock:
+        if not self._close_lock.acquire(timeout=THREAD_JOIN_TIMEOUT_S):
+            return TimeoutError(
+                "CANFD interface close timed out waiting for another close attempt; "
+                "cleanup ownership retained, retry stop()"
+            )
+        try:
             if self._interface_closed:
                 return None
             try:
@@ -492,13 +501,15 @@ class CANFDMessageDispatcher:
                 )
             self._interface_closed = True
             return None
+        finally:
+            self._close_lock.release()
 
     def _close_interface_after_transmit_drain(self) -> LinkerbotError | None:
         transmit_idle = self._transmit_lock.acquire(timeout=THREAD_JOIN_TIMEOUT_S)
         if not transmit_idle:
             self._logger.warning(
                 "CANFD transmit did not stop before interface close; "
-                "closing the interface to interrupt it"
+                "requesting backend shutdown"
             )
             return self._close_interface()
         try:
