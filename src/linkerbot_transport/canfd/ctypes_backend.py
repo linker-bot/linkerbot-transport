@@ -48,6 +48,11 @@ CANFD_EXTENDED_FRAME_FLAG = 1
 CANFD_STANDARD_FRAME_FLAG = 0
 CANFD_REMOTE_FRAME_DISABLED = 0
 CANFD_STATUS_OK = 0
+# Vendor V1.3 tables 1-3: transfer direction/failure and bus diagnostics.
+_FRAME_TRANSMITTED = 0x01
+_FRAME_FAILED = 0x02
+# Normal bus (0x08) and empty TX mailbox (0x20) are not error indicators.
+_BUS_DIAGNOSTIC_MASK = 0x01 | 0x02 | 0x04 | 0x10 | 0x40 | 0x80
 CANFD_SCAN_NO_DEVICE = 0
 CANFD_FRAME_DATA_SIZE = 64
 _DEV_INFO_FIELD_LENGTH = 32
@@ -377,6 +382,10 @@ class CANFDInterface:
         self._closed_event.set()
         self._close_complete_event.set()
         self._lifecycle_ref: _LifecycleReference | None = None
+        self._pending_receive_buffer: ctypes.Array[CanFDMsg] | None = None
+        self._pending_receive_index = 0
+        self._pending_receive_count = 0
+        self._pending_receive_error: Exception | None = None
         self._lib = _load_library(library_path)
         _bind_signatures(self._lib, windows=self._windows)
         # Hot-path zero-alloc buffers. The TX frame is reused across every
@@ -578,7 +587,7 @@ class CANFDInterface:
         max_frames: int = CANFD_DEFAULT_MAX_RECEIVE_FRAMES,
         timeout_ms: int = CANFD_DEFAULT_RECEIVE_TIMEOUT_MS,
     ) -> list[CANFDMessage]:
-        """Receive up to max_frames CANFD frames from the vendor library.
+        """Deliver up to max_frames data frames in native receive order.
 
         Holds ``_rx_lock`` only — independent of send. The vendor library is
         single-reader per channel, so the lock prevents accidental concurrent
@@ -588,7 +597,14 @@ class CANFDInterface:
         capacity (the common case — the dispatcher uses the default). Larger
         requests allocate a fresh array. Returned messages are independent
         immutable copies, so callers may keep them after the next receive
-        overwrites the buffer.
+        overwrites the buffer. RTR and transmit echoes have no device reply.
+
+        Before reporting a later frame error, deliver the valid prefix. The
+        error is raised on the next valid call, before consuming the retained
+        batch suffix or reading the driver again. At most one native batch is
+        retained, and a smaller max_frames also bounds delivery of that suffix.
+        Successful data carrying a bus diagnostic is delivered before reporting
+        that diagnostic; the snapshot does not make its payload invalid.
         """
         if (
             not isinstance(max_frames, int)
@@ -604,26 +620,58 @@ class CANFDInterface:
         self._ensure_open()
         with self._rx_lock:
             self._ensure_open()
-            if max_frames <= CANFD_DEFAULT_MAX_RECEIVE_FRAMES:
-                buffer = self._rx_buffer
-            else:
-                buffer = (CanFDMsg * max_frames)()
-            received = self._lib.CANFD_Receive(
-                *self._channel_args,
-                buffer,
-                max_frames,
-                timeout_ms,
-            )
-            if received < CANFD_STATUS_OK:
-                raise TransportError(f"CANFD_Receive failed with status {received}")
-            if received == CANFD_STATUS_OK:
-                return []
-            if received > max_frames:
-                raise TransportError(
-                    "CANFD_Receive returned more frames than requested: "
-                    f"requested {max_frames}, got {received}"
+            if self._pending_receive_error is not None:
+                error = self._pending_receive_error
+                self._pending_receive_error = None
+                raise error
+            if self._pending_receive_buffer is None:
+                if max_frames <= CANFD_DEFAULT_MAX_RECEIVE_FRAMES:
+                    buffer = self._rx_buffer
+                else:
+                    buffer = (CanFDMsg * max_frames)()
+                received = self._lib.CANFD_Receive(
+                    *self._channel_args,
+                    buffer,
+                    max_frames,
+                    timeout_ms,
                 )
-            return [self._frame_to_message(buffer[i]) for i in range(received)]
+                if received < CANFD_STATUS_OK:
+                    raise TransportError(f"CANFD_Receive failed with status {received}")
+                if received == CANFD_STATUS_OK:
+                    return []
+                if received > max_frames:
+                    raise TransportError(
+                        "CANFD_Receive returned more frames than requested: "
+                        f"requested {max_frames}, got {received}"
+                    )
+                self._pending_receive_buffer = buffer
+                self._pending_receive_index = 0
+                self._pending_receive_count = received
+
+            result = []
+            remaining = self._pending_receive_count - self._pending_receive_index
+            try:
+                for _ in range(min(max_frames, remaining)):
+                    frame = self._pending_receive_buffer[self._pending_receive_index]
+                    # Consume exactly once, even when decoding raises. The
+                    # native batch has already left the adapter's queue.
+                    self._pending_receive_index += 1
+                    message = self._frame_to_message(frame)
+                    if message is not None:
+                        result.append(message)
+                    if frame.BusSatus & _BUS_DIAGNOSTIC_MASK or frame.ErrSatus:
+                        raise self._frame_receive_error(frame)
+            except Exception as error:
+                if not result:
+                    raise
+                # Retain the exception without its receive-frame locals, which
+                # would otherwise keep an exhausted large native array alive.
+                self._pending_receive_error = error.with_traceback(None)
+            finally:
+                if self._pending_receive_index == self._pending_receive_count:
+                    self._pending_receive_buffer = None
+                    self._pending_receive_index = self._pending_receive_count = 0
+            return result
 
     def read_dev_info(self) -> dict[str, str]:
         """Read USB-CANFD adapter information from the vendor library.
@@ -681,7 +729,11 @@ class CANFDInterface:
                 with self._tx_lock:
                     pass
                 with self._rx_lock:
-                    pass
+                    # Once admission is closed, old data and deferred errors
+                    # must not survive even a failed native-close attempt.
+                    self._pending_receive_buffer = None
+                    self._pending_receive_index = self._pending_receive_count = 0
+                    self._pending_receive_error = None
 
                 # Step 3: actually close the vendor side.
                 if self._device_open:
@@ -781,7 +833,11 @@ class CANFDInterface:
             self._tx_frame = saved
         return frame
 
-    def _frame_to_message(self, frame: CanFDMsg) -> CANFDMessage:
+    def _frame_to_message(self, frame: CanFDMsg) -> CANFDMessage | None:
+        if frame.FrameType & _FRAME_FAILED:
+            raise self._frame_receive_error(frame)
+        if frame.RemoteFlag or frame.FrameType & _FRAME_TRANSMITTED:
+            return None
         length = dlc_to_length(frame.DLC)
         # ctypes.string_at copies length bytes in a single C call; the previous
         # ``bytes(frame.Data[:length])`` materializes a Python list first which
@@ -797,6 +853,16 @@ class CANFDInterface:
             is_extended_id=bool(frame.ExternFlag),
             frame_type=frame.FrameType,
             timestamp=frame.TimeStamp,
+        )
+
+    def _frame_receive_error(self, frame: CanFDMsg) -> TransportError:
+        return TransportError(
+            "MiniCANFD receive diagnostic: "
+            f"device_index={self._device_index}, channel_index={self._channel_index}, "
+            f"ID=0x{frame.ID:x}, TimeStamp={frame.TimeStamp}, "
+            f"FrameType=0x{frame.FrameType:02x}, BusSatus=0x{frame.BusSatus:02x}, "
+            f"ErrSatus=0x{frame.ErrSatus:02x}, "
+            f"TECounter={frame.TECounter}, RECounter={frame.RECounter}"
         )
 
     def __enter__(self) -> "CANFDInterface":
