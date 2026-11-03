@@ -362,12 +362,18 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
 
         self._stop(ClosedError("receive router closed"))
 
-    def abort(self, error: BaseException) -> None:
-        """Close all routes with a stable transport failure."""
+    def abort(self, error: BaseException, *, generation: int | None = None) -> None:
+        """Close routes with a failure, optionally only for one generation.
+
+        A mismatched generation leaves the current routes untouched. Omitting
+        it preserves unconditional termination of the current generation.
+        """
 
         if not isinstance(error, BaseException):
             raise ValidationError("error must be a BaseException")
-        self._stop(normalize_error(error))
+        if generation is not None:
+            _validate_generation(generation)
+        self._stop(normalize_error(error), generation=generation)
 
     def record_stale(self) -> None:
         """Count a frame rejected by an outer lifecycle generation gate."""
@@ -546,9 +552,13 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
                 raise DeviceStateError("receive router queue depth became inconsistent")
             self._queue_depth -= 1
 
-    def _stop(self, error: BaseException) -> None:
+    def _stop(self, error: BaseException, *, generation: int | None = None) -> None:
         closed_states: list[_RouteState[MessageT, RouteKeyT]] = []
         with self._lock:
+            # Check and terminate under the same lock as open/subscribe so a
+            # delayed fault cannot close routes from a recovered connection.
+            if generation is not None and generation != self._generation:
+                return
             if not self._running and not self._routes:
                 return
             self._running = False

@@ -191,7 +191,10 @@ class ManagedMessageTransport(Generic[MessageT]):
                     return
                 self._state = TransportState.CLOSING
                 self._active_token = None
-                self._receive_router.close()
+
+            # A receive notifier may be reading cached health while close
+            # waits for its terminal notification. Do not hold its state lock.
+            self._receive_router.close()
 
             try:
                 if receive_callback is not None:
@@ -365,8 +368,9 @@ class ManagedMessageTransport(Generic[MessageT]):
         with self._state_lock:
             if token is not self._active_token:
                 return
+            generation = self._generation
             classified = self._record_error(error, faulted=True)
-        self._receive_router.abort(classified)
+        self._receive_router.abort(classified, generation=generation)
 
     def _record_error(self, error: BaseException, *, faulted: bool) -> LinkerbotError:
         classified = normalize_error(error)

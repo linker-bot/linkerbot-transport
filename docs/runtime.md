@@ -78,9 +78,10 @@ counted and the frame is dropped. The delivered message keeps its original ID,
 flags and payload.
 
 An actor may pass `on_available=event.set` to receive edge-triggered readiness
-notifications. The callback runs synchronously on the receive path, must return
-immediately, and must not perform protocol I/O. It is also called when the route
-closes or aborts.
+notifications. The callback runs synchronously on the receiving or terminating
+thread, must return immediately, and must not perform protocol I/O. It is also
+called when the route closes or aborts. Notifications run outside the Transport
+and Router state locks, so callbacks may read their cached `get_health()` snapshots.
 
 `RoutedMessage` carries a monotonic receive timestamp, connection generation and
 per-generation sequence. A full inbox drops the newly received frame. Route
@@ -101,7 +102,11 @@ bus-utilization measurements.
 
 Closing, aborting, or recovering closes routes and wakes blocked receivers.
 Frames arriving from a previous callback generation are counted but are never
-delivered to the new generation.
+delivered to the new generation. A delayed fault from an old dispatcher cannot
+abort routes opened by recovery, even if it passed the initial callback gate
+before recovery started. Standalone `ReceiveRouter` callers can use
+`abort(error, generation=n)` to terminate only the matching generation; omitting
+`generation` retains unconditional termination of the current routes.
 
 ## Send receipts
 
