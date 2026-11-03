@@ -61,6 +61,61 @@ def make_interface(
     return backend.CANFDInterface()
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "configured,override,dlc",
+    [(0x04, 0, 9), (0, None, 9), (0x04, 0x08, 1), (0x08, None, 1)],
+)
+def test_invalid_effective_classic_frame_never_enters_native_transmit(
+    monkeypatch, batch, configured, override, dlc
+):
+    lib = FakeLibrary()
+    monkeypatch.setattr(backend, "_load_library", lambda _: lib)
+    interface = backend.CANFDInterface(config=CANFDConfigOptions(frame_type=configured))
+    invalid = CANFDMessage(
+        1, bytes(backend.dlc_to_length(dlc)), dlc=dlc, frame_type=override
+    )
+    valid = CANFDMessage(2, b"ok", frame_type=0x04)
+    try:
+        with pytest.raises(ValidationError):
+            if batch:
+                interface.send_batch([valid, invalid])
+            else:
+                interface.send(invalid)
+        assert not lib.CANFD_Transmit.calls
+        interface.send(valid)
+        assert len(lib.CANFD_Transmit.calls) == 1
+    finally:
+        interface.close()
+
+
+@pytest.mark.parametrize("dlc", range(9, 16))
+def test_native_fd_still_accepts_all_large_dlcs(monkeypatch, dlc):
+    lib = FakeLibrary()
+    interface = make_interface(monkeypatch, lib)
+    try:
+        interface.send(CANFDMessage(1, bytes(backend.dlc_to_length(dlc)), dlc=dlc))
+        assert len(lib.CANFD_Transmit.calls) == 1
+        assert interface._tx_frame.FrameType == 0x04
+        assert interface._tx_frame.DLC == dlc
+    finally:
+        interface.close()
+
+
+@pytest.mark.parametrize("frame_type,dlc", [(0, 8), (0x10, 8), (0x14, 15), (0x0C, 15)])
+def test_native_frame_validation_preserves_other_vendor_bits(
+    monkeypatch, frame_type, dlc
+):
+    lib = FakeLibrary()
+    interface = make_interface(monkeypatch, lib)
+    try:
+        interface.send(CANFDMessage(1, b"ok", dlc=dlc, frame_type=frame_type))
+        assert interface._tx_frame.FrameType == frame_type
+        assert len(lib.CANFD_Transmit.calls) == 1
+    finally:
+        interface.close()
+
+
 @pytest.fixture
 def isolated_library_caches() -> Iterator[None]:
     with backend._library_load_lock:

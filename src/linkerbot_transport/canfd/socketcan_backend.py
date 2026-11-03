@@ -192,6 +192,8 @@ def _format_setup_command(
     ]
     if fd:
         parts.append(f"dbitrate {data_bitrate} fd on")
+    else:
+        parts.append("fd off")
     return " ".join(parts)
 
 
@@ -251,6 +253,8 @@ def _bring_up(channel: str, bitrate: int, data_bitrate: int, fd: bool) -> None:
     args = ["link", "set", channel, "up", "type", "can", "bitrate", str(bitrate)]
     if fd:
         args += ["dbitrate", str(data_bitrate), "fd", "on"]
+    else:
+        args += ["fd", "off"]
     _run_ip(args)
 
 

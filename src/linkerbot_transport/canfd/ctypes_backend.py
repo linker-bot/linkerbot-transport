@@ -826,13 +826,18 @@ class CANFDInterface:
         vendor library never observes stale bytes from a previous frame's
         DLC padding.
         """
-        target.ID = message.arbitration_id
-        target.TimeStamp = 0
-        target.FrameType = (
+        frame_type = (
             message.frame_type
             if message.frame_type is not None
             else self._config.frame_type
         )
+        if frame_type & 0x08 and not frame_type & 0x04:
+            raise ValidationError("FrameType BRS bit requires the CAN FD bit")
+        if not frame_type & 0x04 and message.dlc is not None and message.dlc > 8:
+            raise ValidationError("classic CAN frames cannot use a DLC greater than 8")
+        target.ID = message.arbitration_id
+        target.TimeStamp = 0
+        target.FrameType = frame_type
         target.DLC = message.dlc or 0
         target.ExternFlag = (
             CANFD_EXTENDED_FRAME_FLAG

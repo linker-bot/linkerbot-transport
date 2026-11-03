@@ -18,6 +18,14 @@ finally:
     transport.close()
 ```
 
+内置高层 CAN FD Transport 打开时只启动接收 worker，同步发送走 `send_now()`；若调用方
+随后选择 dispatcher 的排队 `send()`，发送 worker 才按需启动。直接构造低层
+`CANFDMessageDispatcher` 默认仍提前启动，传 `start_send_worker=False` 可选择懒启动。
+首次排队发送可能包含线程启动开销；启动失败时不会受理队列回执。
+CAN FD 排队发送 worker 启动失败后，当前 dispatcher 停止并拒绝后续发送；
+应先停止它，再新建 dispatcher，或调用其所属 Transport 的 `recover()`。
+`Thread.start()` 被中断时可能已创建原生线程，因此不能重启同一个启动结果不确定的线程。
+
 构造阶段不打开硬件或启动 worker。`open()`、`close()` 幂等；清理失败会保留在对象上，
 可通过 `close()` 或 `recover()` 重试。恢复会生成新的连接代次、关闭旧路由且不重放旧命令，
 恢复后需要重新注册路由。

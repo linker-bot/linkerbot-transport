@@ -148,6 +148,13 @@ Windows 的 `device_index` 对应 DLL 枚举的**通道编号**，`channel_index
 `1c7a7fdb2b78f276cea84127f9ad72af6f7fe4004132f151586cd7899db8c5a8`。
 这只是对该样本的静态证据，不代表所有厂商 DLL 版本已完成硬件验收。
 
+## 发送帧校验
+
+单帧和批量发送在调用厂商 `CANFD_Transmit` 前，按消息的 `frame_type` 或继承的
+`CANFDConfigOptions.frame_type` 校验有效帧类型。经典帧（未设置 `0x04`）的 DLC
+不得超过 8，BRS（`0x08`）必须同时启用 FD。无效组合报告 `ValidationError`，整次
+批量调用不发送任何帧；正常 FD DLC 9–15 及其他厂商控制位不受此校验限制。
+
 ## 接收数据、诊断与批次顺序
 
 接收按同一份 V1.3 手册第 8–9 页的表 1–3 解释状态字段，两种平台使用相同策略：

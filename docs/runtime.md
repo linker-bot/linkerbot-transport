@@ -18,6 +18,17 @@ finally:
     transport.close()
 ```
 
+Built-in high-level CAN FD transports start only their receive worker on open.
+They send synchronously through `send_now()`; if their dispatcher is later used
+for queued `send()`, its transmit worker starts on demand. Direct low-level
+`CANFDMessageDispatcher` construction keeps eager startup by default and accepts
+`start_send_worker=False` for the same lazy behavior. The first queued send can
+therefore pay thread-startup cost; a startup failure accepts no queued receipt.
+If a CAN FD queued-send worker cannot start, the dispatcher stops
+and rejects later sends. Stop it and create a new dispatcher, or call the owning
+transport's `recover()`. An interrupted `Thread.start()` may already have created
+a native thread, so starting the same uncertain thread again is unsafe.
+
 Construction does not open hardware or start workers. `open()` and `close()` are
 idempotent. A failed cleanup remains visible to `close()`/`recover()` so the
 resource can be released explicitly. Recovery creates a new connection

@@ -83,6 +83,8 @@ class CANFDMessageDispatcher:
         on_bus_error: Callable[[Exception], None] | None = None,
         max_consecutive_errors: int = DEFAULT_MAX_CONSECUTIVE_ERRORS,
         interface: CANFDBackend | None = None,
+        *,
+        start_send_worker: bool = True,
     ) -> None:
         """Initialize dispatcher threads for one CANFD interface.
 
@@ -91,6 +93,9 @@ class CANFDMessageDispatcher:
         When omitted, the dispatcher constructs a vendor ``CANFDInterface``
         using ``device_index`` / ``channel_index`` / ``library_path`` / ``config``,
         preserving the original behaviour.
+
+        ``start_send_worker=False`` leaves the queue worker unstarted until the
+        first queued ``send()``. Synchronous ``send_now()`` needs no TX worker.
         """
         if (
             not isinstance(max_consecutive_errors, int)
@@ -98,6 +103,8 @@ class CANFDMessageDispatcher:
             or max_consecutive_errors <= 0
         ):
             raise ValidationError("max_consecutive_errors must be a positive int")
+        if not isinstance(start_send_worker, bool):
+            raise ValidationError("start_send_worker must be bool")
 
         self._interface: CANFDBackend = (
             interface
@@ -144,7 +151,8 @@ class CANFDMessageDispatcher:
         )
         try:
             self._recv_thread.start()
-            self._send_thread.start()
+            if start_send_worker:
+                self._send_thread.start()
         except BaseException as error:
             try:
                 CANFDMessageDispatcher.stop(self)
@@ -355,6 +363,8 @@ class CANFDMessageDispatcher:
                 state.mark_dispatched()
                 state.marked = True
             return _completed_receipt()
+        if self._send_thread.ident is None:
+            self._ensure_send_worker()
         receipt = CANFDSendReceipt()
         with self._error_lock:
             self._raise_if_cannot_send_locked()
@@ -370,6 +380,33 @@ class CANFDMessageDispatcher:
                 self._receipts.discard(receipt)
                 raise
         return receipt
+
+    def _ensure_send_worker(self) -> None:
+        failure: Exception | None = None
+        try:
+            with self._error_lock:
+                self._raise_if_cannot_send_locked()
+                if self._send_thread.ident is None:
+                    try:
+                        self._send_thread.start()
+                    except BaseException as error:
+                        # start() can be interrupted after spawning an OS thread
+                        # but before bootstrap assigns ident (Python 3.10/3.11).
+                        # Stop this dispatcher before allowing another caller in;
+                        # never retry start() on the same uncertain Thread.
+                        failure = _send_error(error, "CANFD send worker startup failed")
+                        self._set_bus_error_locked(failure)
+                        raise
+        except BaseException as error:
+            if failure is not None:
+                try:
+                    self._notify_bus_error(failure)
+                except BaseException as notification_error:
+                    if isinstance(error, Exception) and not isinstance(
+                        notification_error, Exception
+                    ):
+                        raise notification_error from error
+            raise
 
     def send_now(self, message: CANFDMessage) -> None:
         """Synchronously send a frame for lifecycle-aware command scheduling."""
