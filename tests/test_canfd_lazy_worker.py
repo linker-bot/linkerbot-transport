@@ -172,12 +172,21 @@ def test_stop_before_first_queued_send_does_not_start_worker():
     assert backend.closed.is_set()
 
 
-def test_stop_racing_lazy_start_leaves_no_worker_or_receipt(monkeypatch):
+@pytest.mark.parametrize(
+    "stop_before_enqueue", [True, False], ids=["stop-first", "enqueue-first"]
+)
+def test_stop_racing_lazy_start_leaves_no_worker_or_receipt(
+    monkeypatch, stop_before_enqueue
+):
     backend = Backend()
     dispatcher = CANFDMessageDispatcher(interface=backend, start_send_worker=False)
     real_start = threading.Thread.start
-    entered, release, stopping = (threading.Event() for _ in range(3))
-    receipts, errors = [], []
+    real_ensure_worker = dispatcher._ensure_send_worker
+    real_enqueue = dispatcher._send_queue.put_nowait
+    entered, release, stopping, stopped, enqueued = (
+        threading.Event() for _ in range(5)
+    )
+    receipts, send_errors, stop_errors = [], [], []
 
     def gated_start(thread):
         if thread is dispatcher._send_thread:
@@ -187,18 +196,38 @@ def test_stop_racing_lazy_start_leaves_no_worker_or_receipt(monkeypatch):
 
     monkeypatch.setattr(threading.Thread, "start", gated_start)
 
+    def gated_ensure_worker():
+        real_ensure_worker()
+        if stop_before_enqueue:
+            # Startup has released _error_lock, but the send is not admitted.
+            # Let stop finish before send checks admission again.
+            assert stopped.wait(2)
+
+    def record_enqueue(item):
+        real_enqueue(item)
+        enqueued.set()
+
+    monkeypatch.setattr(dispatcher, "_ensure_send_worker", gated_ensure_worker)
+    monkeypatch.setattr(dispatcher._send_queue, "put_nowait", record_enqueue)
+
     def send():
         try:
             receipts.append(dispatcher.send(CANFDMessage(1, b"x")))
         except BaseException as error:
-            errors.append(error)
+            send_errors.append(error)
 
     def stop():
         stopping.set()
         try:
+            if not stop_before_enqueue:
+                # Receipt registration and enqueue precede stop's admission
+                # gate; the admitted receipt must reach a terminal state.
+                assert enqueued.wait(2)
             dispatcher.stop()
         except BaseException as error:
-            errors.append(error)
+            stop_errors.append(error)
+        finally:
+            stopped.set()
 
     producer, closer = threading.Thread(target=send), threading.Thread(target=stop)
     producer.start()
@@ -208,16 +237,30 @@ def test_stop_racing_lazy_start_leaves_no_worker_or_receipt(monkeypatch):
         assert stopping.wait(1)
     finally:
         release.set()
+        if closer.ident is None:
+            # Unblock the producer even if setup failed before closer.start().
+            stopped.set()
         producer.join(2)
         if closer.ident is not None:
             closer.join(2)
-        assert not producer.is_alive() and not closer.is_alive()
         dispatcher.stop()
-    assert errors == [] and len(receipts) == 1
-    assert receipts[0].done()
-    assert receipts[0].outcome in (SendOutcome.DISPATCHED, SendOutcome.FAILED)
-    if receipts[0].outcome is SendOutcome.FAILED:
-        assert isinstance(receipts[0].exception(0), ClosedError)
+        assert not producer.is_alive() and not closer.is_alive()
+    assert stop_errors == []
+    if stop_before_enqueue:
+        assert receipts == []
+        assert len(send_errors) == 1
+        assert type(send_errors[0]) is RuntimeError
+        assert str(send_errors[0]) == "Cannot send on a stopped CANFDMessageDispatcher"
+        assert not enqueued.is_set()
+        assert dispatcher._send_queue.empty()
+        assert backend.accepted == []
+    else:
+        assert send_errors == [] and len(receipts) == 1
+        assert receipts[0].done()
+        assert receipts[0].outcome in (SendOutcome.DISPATCHED, SendOutcome.FAILED)
+        if receipts[0].outcome is SendOutcome.FAILED:
+            assert isinstance(receipts[0].exception(0), ClosedError)
+    assert not dispatcher._receipts.has_pending()
     assert not dispatcher._recv_thread.is_alive()
     assert not dispatcher._send_thread.is_alive()
     assert backend.closed.is_set()

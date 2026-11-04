@@ -235,9 +235,13 @@ class _ReceiptTracker:
         self._pending: dict[SendReceipt, object] = {}
         self._publishers: dict[SendReceipt, object] = {}
         self._failure_publisher: object | None = None
+        # A conservative hint, not another owner/result index. Registration
+        # sets it before mutation so an interrupt can only cause an extra scan.
+        self._needs_failure_resolution = False
 
     def register(self, receipt: SendReceipt) -> None:
         with self._lock:
+            self._needs_failure_resolution = True
             self._pending.setdefault(receipt, _UNRESOLVED)
 
     def register_failed(self, receipt: SendReceipt, error: BaseException) -> None:
@@ -274,8 +278,14 @@ class _ReceiptTracker:
         publisher = object()
         try:
             with self._lock:
+                if (
+                    self._failure_publisher is not None
+                    and not self._needs_failure_resolution
+                ):
+                    return
                 receipts = tuple(self._pending)
                 self._resolve_locked(receipts, error)
+                self._needs_failure_resolution = False
                 if self._failure_publisher is not None:
                     return
                 # Reentrant stop callbacks leave publication to this owner,

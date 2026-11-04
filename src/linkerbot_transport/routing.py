@@ -188,6 +188,10 @@ class _RouteState(Generic[MessageT, RouteKeyT]):
     def notify_available(self) -> None:
         """Run the edge-triggered notifier outside the receive-router lock."""
 
+        # A notifier may be disabled after failure, but is never installed or
+        # re-enabled after construction. Queue waiters are notified by offer().
+        if self._on_available is None:
+            return
         with self._notification_lock:
             with self._condition:
                 if not self._active:

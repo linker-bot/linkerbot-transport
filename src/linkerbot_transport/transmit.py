@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from enum import Enum
-from itertools import islice
+from itertools import chain, islice
 from typing import Generic, TypeVar
 
 from .errors import (
@@ -174,6 +174,10 @@ class TransmitArbiter(Generic[MessageT]):
         self._condition = threading.Condition(threading.RLock())
         self._cleanup_receipts = _ReceiptTracker()
         self._latest: dict[tuple[Hashable, Hashable], _PendingSend[MessageT]] = {}
+        # Derived membership cache only. Invalidate before changing queue
+        # membership, then publish the updated cache after both mutations.
+        # An interrupt leaves None, so the next lookup rebuilds from _latest.
+        self._latest_endpoint_counts: dict[Hashable, int] | None = {}
         self._fifo: dict[Hashable, deque[_PendingSend[MessageT]]] = defaultdict(deque)
         self._fifo_size = 0
         self._in_flight: _PendingSend[MessageT] | None = None
@@ -410,8 +414,16 @@ class TransmitArbiter(Generic[MessageT]):
             )
             if options.policy is SendPolicy.LATEST:
                 previous = self._latest.get(latest_key)
-                self._latest[latest_key] = pending
-                if previous is not None:
+                if previous is None:
+                    counts = self._latest_endpoint_counts
+                    self._latest_endpoint_counts = None
+                    self._latest[latest_key] = pending
+                    if counts is not None:
+                        endpoint = options.endpoint_id
+                        counts[endpoint] = counts.get(endpoint, 0) + 1
+                    self._latest_endpoint_counts = counts
+                else:
+                    self._latest[latest_key] = pending
                     superseded = previous.receipt
                     self._superseded += 1
             else:
@@ -784,9 +796,15 @@ class TransmitArbiter(Generic[MessageT]):
 
     def _claim_next_locked(self) -> _PendingSend[MessageT]:
         now = self._monotonic()
-        candidates = list(self._latest.values())
-        candidates.extend(queue[0] for queue in self._fifo.values() if queue)
-        job = min(candidates, key=lambda candidate: self._rank(candidate, now))
+        candidates = chain(
+            self._latest.values(), (queue[0] for queue in self._fifo.values() if queue)
+        )
+        job = next(candidates)
+        best_rank = self._rank(job, now)
+        for candidate in candidates:
+            rank = self._rank(candidate, now)
+            if rank < best_rank:
+                job, best_rank = candidate, rank
 
         # Transfer cleanup ownership before removing the job from its queue.
         # An interrupt during removal must leave the receipt reachable.
@@ -794,7 +812,16 @@ class TransmitArbiter(Generic[MessageT]):
         options = job.options
         if options.policy is SendPolicy.LATEST:
             key = (options.endpoint_id, options.command_family)
+            counts = self._latest_endpoint_counts
+            self._latest_endpoint_counts = None
             del self._latest[key]
+            if counts is not None:
+                remaining = counts[options.endpoint_id] - 1
+                if remaining:
+                    counts[options.endpoint_id] = remaining
+                else:
+                    del counts[options.endpoint_id]
+            self._latest_endpoint_counts = counts
         else:
             queue = self._fifo[options.endpoint_id]
             claimed = queue.popleft()
@@ -837,7 +864,9 @@ class TransmitArbiter(Generic[MessageT]):
             pending.extend(job for job in queue if job is not self._in_flight)
         for job in pending:
             self._cleanup_receipts.register_failed(job.receipt, error)
+        self._latest_endpoint_counts = None
         self._latest.clear()
+        self._latest_endpoint_counts = {}
         self._fifo.clear()
         self._fifo_size = 0
         self._last_served.clear()
@@ -853,8 +882,20 @@ class TransmitArbiter(Generic[MessageT]):
             pending.extend(fifo)
         for job in pending:
             self._cleanup_receipts.register_failed(job.receipt, error)
+        counts = self._latest_endpoint_counts
+        self._latest_endpoint_counts = None
         for key in latest_keys:
             del self._latest[key]
+            # Only removed jobs change membership; a non-reflexive endpoint
+            # can match no latest keys despite being present in the cache.
+            if counts is not None:
+                endpoint = key[0]
+                remaining = counts[endpoint] - 1
+                if remaining:
+                    counts[endpoint] = remaining
+                else:
+                    del counts[endpoint]
+        self._latest_endpoint_counts = counts
         if fifo is not None:
             self._fifo.pop(endpoint_id)
             self._fifo_size -= sum(job.frame_count for job in fifo)
@@ -864,7 +905,13 @@ class TransmitArbiter(Generic[MessageT]):
     def _forget_idle_endpoint_locked(self, endpoint_id: Hashable) -> None:
         if endpoint_id in self._fifo:
             return
-        if any(key[0] == endpoint_id for key in self._latest):
+        counts = self._latest_endpoint_counts
+        if counts is None:
+            counts = {}
+            for endpoint, _ in self._latest:
+                counts[endpoint] = counts.get(endpoint, 0) + 1
+            self._latest_endpoint_counts = counts
+        if endpoint_id in counts:
             return
         if (
             self._in_flight is not None
