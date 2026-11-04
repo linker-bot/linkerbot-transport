@@ -10,8 +10,9 @@ from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, islice
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 
+from .contracts import _MAX_SEND_BATCH_FRAMES
 from .errors import (
     ClosedError,
     DeviceNotReadyError,
@@ -24,6 +25,16 @@ from .errors import (
 from .receipts import BatchSendReceipt, SendOutcome, SendReceipt, _ReceiptTracker
 
 MessageT = TypeVar("MessageT")
+
+
+class _BatchDispatch(Protocol[MessageT]):
+    def __call__(
+        self,
+        messages: tuple[MessageT, ...],
+        *,
+        expected_generation: int,
+        on_progress: Callable[[int], None],
+    ) -> BatchSendReceipt: ...
 
 
 class SendPolicy(str, Enum):
@@ -130,12 +141,21 @@ class TransmitArbiter(Generic[MessageT]):
     already own I/O actors: submission remains non-blocking, and one actor calls
     :meth:`drain` to cooperatively empty the shared queue. Concurrent actors can
     still enqueue and replace unclaimed latest work while a drain is active.
+
+    ``dispatch_batch`` explicitly enables blocks of at most 32 frames for FIFO
+    batches. Use a managed transport's ``send_batch`` and open the arbiter with
+    that transport's generation. A custom callback accepts ``messages``,
+    ``expected_generation`` and ``on_progress`` keywords, and returns a
+    ``BatchSendReceipt``. It reports cumulative confirmed progress within that
+    block before publishing the receipt; process-interrupt retries may repeat
+    the last count. Single messages keep the ordinary ``dispatch`` path.
     """
 
     def __init__(
         self,
         dispatch: Callable[[MessageT], SendReceipt],
         *,
+        dispatch_batch: _BatchDispatch[MessageT] | None = None,
         latest_capacity: int = 64,
         fifo_capacity: int = 64,
         aging_quantum_s: float = 0.05,
@@ -145,6 +165,8 @@ class TransmitArbiter(Generic[MessageT]):
     ) -> None:
         if not callable(dispatch):
             raise ValidationError("dispatch must be callable")
+        if dispatch_batch is not None and not callable(dispatch_batch):
+            raise ValidationError("dispatch_batch must be callable")
         if (
             not isinstance(latest_capacity, int)
             or isinstance(latest_capacity, bool)
@@ -165,6 +187,7 @@ class TransmitArbiter(Generic[MessageT]):
             raise ValidationError("mode must be a TransmitMode")
 
         self._dispatch = dispatch
+        self._dispatch_batch = dispatch_batch
         self._latest_capacity = latest_capacity
         self._fifo_capacity = fifo_capacity
         self._aging_quantum_s = float(aging_quantum_s)
@@ -733,53 +756,115 @@ class TransmitArbiter(Generic[MessageT]):
 
     def _dispatch_claimed(self, job: _PendingSend[MessageT]) -> None:
         failure: BaseException | None = None
+        interrupted: BaseException | None = None
         dispatched = False
         try:
-            deadline = job.options.deadline_at_s
-            if deadline is not None and deadline <= self._monotonic():
-                with self._condition:
-                    self._expired += 1
-                raise TimeoutError("send deadline expired before dispatch")
-            messages = (job.message,) if job.batch is None else job.batch
-            for index, message in enumerate(messages):
-                # Close can cancel the unsent suffix; it must not replay on open.
-                if index:
+            try:
+                deadline = job.options.deadline_at_s
+                if deadline is not None and deadline <= self._monotonic():
                     with self._condition:
-                        if not self._accepting:
-                            raise ClosedError("transmit closed during batch dispatch")
-                downstream = self._dispatch(message)
-                if not isinstance(downstream, SendReceipt):
-                    raise TransportError("dispatch must return SendReceipt")
-                result = downstream.result()
-                if result.outcome is not SendOutcome.DISPATCHED:
-                    raise TransportError(
-                        f"downstream send ended as {result.outcome.value}"
-                    )
-                if isinstance(job.receipt, BatchSendReceipt):
-                    job.receipt._frame_dispatched()
-            dispatched = True
-        except Exception as error:
-            failure = normalize_error(error)
+                        self._expired += 1
+                    raise TimeoutError("send deadline expired before dispatch")
+                messages = (job.message,) if job.batch is None else job.batch
+                batch_dispatch = self._dispatch_batch if len(messages) > 1 else None
+                block_size = 1 if batch_dispatch is None else _MAX_SEND_BATCH_FRAMES
+                for index in range(0, len(messages), block_size):
+                    # Close can cancel the unsent suffix; it must not replay on open.
+                    if index:
+                        with self._condition:
+                            if not self._accepting:
+                                raise ClosedError(
+                                    "transmit closed during batch dispatch"
+                                )
+                    if batch_dispatch is None:
+                        downstream = self._dispatch(messages[index])
+                    else:
+                        assert isinstance(job.receipt, BatchSendReceipt)
+                        block = messages[index : index + block_size]
 
-        # Record physical completion before synchronous receipt callbacks.
-        # Retain the job until its receipt is terminal, so an interrupt during
-        # publication still leaves the outer cleanup an owner for the receipt.
-        with self._condition:
-            sent_count, failed_count, _ = self._completion_counts
-            self._completion_counts = (
-                sent_count + int(dispatched),
-                failed_count + int(not dispatched),
-                job.sequence,
-            )
-            self._condition.notify_all()
+                        def record_progress(
+                            count: int, *, offset: int = index, size: int = len(block)
+                        ) -> None:
+                            if type(count) is not int or not 0 <= count <= size:
+                                raise ValidationError("invalid batch dispatch progress")
+                            job.receipt._set_sent_frames(offset + count)
+                            if count < size:
+                                with self._condition:
+                                    if not self._accepting:
+                                        raise ClosedError(
+                                            "transmit closed during batch dispatch"
+                                        )
 
-        try:
+                        downstream = batch_dispatch(
+                            block,
+                            expected_generation=job.receipt.generation,
+                            on_progress=record_progress,
+                        )
+                    if not isinstance(downstream, SendReceipt):
+                        raise TransportError("dispatch must return SendReceipt")
+                    if batch_dispatch is not None and (
+                        not isinstance(downstream, BatchSendReceipt)
+                        or downstream.frame_count != len(block)
+                        or downstream.generation != job.receipt.generation
+                    ):
+                        raise TransportError(
+                            "batch dispatch returned a mismatched receipt"
+                        )
+                    try:
+                        result = downstream.result()
+                    finally:
+                        if batch_dispatch is not None:
+                            job.receipt._set_sent_frames(index + downstream.sent_frames)
+                    if result.outcome is not SendOutcome.DISPATCHED:
+                        raise TransportError(
+                            f"downstream send ended as {result.outcome.value}"
+                        )
+                    if batch_dispatch is not None:
+                        if job.receipt.sent_frames != index + len(block):
+                            raise TransportError(
+                                "batch dispatch did not confirm all frames"
+                            )
+                    elif isinstance(job.receipt, BatchSendReceipt):
+                        job.receipt._frame_dispatched()
+                dispatched = True
+            except BaseException as error:
+                if isinstance(error, Exception):
+                    # Full progress cannot override a failed or invalid receipt.
+                    failure = normalize_error(error)
+                elif (
+                    isinstance(job.receipt, BatchSendReceipt)
+                    and job.receipt.sent_frames == job.frame_count
+                ):
+                    # A process interrupt after final confirmation must preserve
+                    # success, propagate unchanged and stop later queued work.
+                    dispatched = True
+                    interrupted = error
+                else:
+                    raise
+
+            # Record physical completion before synchronous receipt callbacks.
+            # Keep the claimed job until publication is terminal, so interrupted
+            # completion accounting and publication can both retain its result.
+            with self._condition:
+                self._record_completion_locked(job, dispatched=dispatched)
+
             if dispatched:
                 job.receipt._dispatch()
             else:
                 if failure is None:
                     failure = TransportError("send failed without an error")
                 job.receipt._fail(failure)
+        except BaseException:
+            if dispatched and isinstance(job.receipt, BatchSendReceipt):
+                with self._condition:
+                    # Counting is idempotent if the first commit was interrupted.
+                    # Cleanup must publish success even if publication is
+                    # interrupted again and close() has to retry it later.
+                    self._record_completion_locked(job, dispatched=True)
+                    self._cleanup_receipts.register_succeeded(job.receipt)
+            if interrupted is not None:
+                raise interrupted
+            raise
         finally:
             # If publication itself was interrupted before becoming terminal,
             # leave ownership to _run() / _drain_on_caller() cleanup.
@@ -789,6 +874,21 @@ class TransmitArbiter(Generic[MessageT]):
                         self._in_flight = None
                     self._forget_idle_endpoint_locked(job.options.endpoint_id)
                 self._condition.notify_all()
+
+        if interrupted is not None:
+            raise interrupted
+
+    def _record_completion_locked(
+        self, job: _PendingSend[MessageT], *, dispatched: bool
+    ) -> None:
+        sent_count, failed_count, sequence = self._completion_counts
+        if sequence != job.sequence:
+            self._completion_counts = (
+                sent_count + int(dispatched),
+                failed_count + int(not dispatched),
+                job.sequence,
+            )
+        self._condition.notify_all()
 
     def _add_failed_locked(self, count: int) -> None:
         sent_count, failed_count, sequence = self._completion_counts

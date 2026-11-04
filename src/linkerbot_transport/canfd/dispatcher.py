@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from linkerbot_transport.contracts import _MAX_SEND_BATCH_FRAMES
 from linkerbot_transport.errors import (
     ClosedError,
     ErrorCode,
@@ -411,6 +412,35 @@ class CANFDMessageDispatcher:
     def send_now(self, message: CANFDMessage) -> None:
         """Synchronously send a frame for lifecycle-aware command scheduling."""
         self._transmit(lambda: self._interface.send(message), "CANFD send failed")
+
+    def send_batch_now(
+        self,
+        messages: tuple[CANFDMessage, ...],
+        *,
+        on_progress: Callable[[int], None],
+    ) -> None:
+        """Send one bounded block and publish its confirmed prefix outside locks.
+
+        Failed native blocks have unknown physical results and are never
+        retried. Backends without native batching retain per-frame progress.
+        """
+
+        if not 1 <= len(messages) <= _MAX_SEND_BATCH_FRAMES:
+            raise ValidationError(
+                f"a synchronous batch must contain 1..{_MAX_SEND_BATCH_FRAMES} frames"
+            )
+        if not callable(on_progress):
+            raise ValidationError("on_progress must be callable")
+        send_batch = getattr(self._interface, "send_batch", None)
+        if len(messages) > 1 and callable(send_batch):
+            self._transmit(
+                lambda: send_batch(list(messages)), "CANFD batch send failed"
+            )
+            on_progress(len(messages))
+        else:
+            for count, message in enumerate(messages, 1):
+                self.send_now(message)
+                on_progress(count)
 
     def _transmit(self, send: Callable[[], None], operation: str) -> None:
         fatal_error = None

@@ -204,6 +204,45 @@ finally:
 物理 I/O 中止时通过 `BatchSendReceipt.sent_frames` 查看已发送前缀。准入原子不等于物理执行
 或设备确认原子。
 
+### 可选的显式批量发送
+
+内置 managed transport 提供同步 `send_batch()`。为 arbiter 显式传入该回调后，
+`submit_fifo_batch()` 会把已提交的一组帧分成最多 32 帧的物理块，不等待其他请求攒批：
+
+```python
+arbiter = TransmitArbiter(
+    transport.send,
+    dispatch_batch=transport.send_batch,
+    mode=TransmitMode.CALLER,
+)
+arbiter.open(generation=transport.get_health().generation)
+receipt = arbiter.submit_fifo_batch(frames, endpoint_id="arm")
+arbiter.drain()
+receipt.result(timeout=0.1)
+```
+
+具有原生批量能力的 CAN FD 后端对 51 帧执行两次调用（32＋19）。单帧仍走单帧接口，
+不支持原生批量的 dispatcher/backend 逐帧发送；未传入 `dispatch_batch` 的既有调用方式
+保持逐帧路径。该能力不要求第三方 `MessageTransport` 或 `CANFDBackend` 实现新方法。
+arm/hand 的现有包装需要另行显式接入，升级 transport 本身不会自动加速这些包装。
+
+每个块都校验 `expected_generation`；arbiter 应使用同一 transport 的当前代次打开。
+停止会等待当前物理调用结束，再取消剩余后缀；无法撤回已交给驱动的整个块。
+不支持批量时可在已完成帧之间取消。截止时间仍只在整组开始前检查。
+物理失败按每次后端调用计入已有的连续错误阈值，不按块内帧数重复计数。
+
+`sent_frames` 只累计确认成功的连续前缀。短发送或异常块即使产生部分物理效果，也不增加
+确认计数；不自动重发该块或其后缀，调用方也不能把该计数当作安全的重放偏移。
+成功块的健康统计与进度在回执完成前提交；已确认整组成功不会被后续进程中断改成失败，
+但中断仍会原样传播并终止其他未发送工作。
+
+直接调用 `transport.send_batch(messages)` 每次接受 1～32 帧，过长的迭代器最多读取
+33 项便拒绝，空批次也会拒绝。可选 `on_progress(count)` 回调用于同步转交本块的确认
+进度，在 I/O 锁和状态锁之外执行；它必须快速、支持重复的累计计数，抛错会阻止剩余帧。
+自定义 arbiter 批量回调遵循
+`callback(messages, *, expected_generation, on_progress) -> BatchSendReceipt`。
+完整进度不会覆盖返回回执的代次、帧数校验错误或失败结果，这些错误仍由 FIFO 批次回执报告。
+
 Caller 模式中的 `KeyboardInterrupt`、`SystemExit` 等进程中断会先停止受理、终结未发送
 回执，再原样传播给调用方；批次保留已成功发送的前缀。重新打开后不会重放被终止的命令。
 

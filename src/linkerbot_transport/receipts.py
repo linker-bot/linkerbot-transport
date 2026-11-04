@@ -221,6 +221,17 @@ class BatchSendReceipt(SendReceipt):
         with self._transition_lock:
             self._sent_frames += 1
 
+    def _set_sent_frames(self, count: int) -> None:
+        """Publish a confirmed prefix, including progress before interruption."""
+
+        with self._transition_lock:
+            if (
+                type(count) is not int
+                or not self._sent_frames <= count <= self._frame_count
+            ):
+                raise ValueError("confirmed frame count must be monotonic and in range")
+            self._sent_frames = count
+
 
 _UNRESOLVED = object()
 
@@ -250,6 +261,13 @@ class _ReceiptTracker:
         with self._lock:
             if self._pending.get(receipt, _UNRESOLVED) is _UNRESOLVED:
                 self._pending[receipt] = error
+
+    def register_succeeded(self, receipt: SendReceipt) -> None:
+        """Retain confirmed success when interrupted publication must retry."""
+
+        with self._lock:
+            if self._pending.get(receipt, _UNRESOLVED) is _UNRESOLVED:
+                self._pending[receipt] = None
 
     def has_pending(self) -> bool:
         with self._lock:

@@ -261,6 +261,56 @@ batch are not interleaved with another job. `max_pending_age_s` rejects a new
 batch when the oldest queued or in-flight work has reached the age limit.
 `deadline_at_s` is checked before the first frame; it does not truncate a
 batch that has already started.
+
+### Optional explicit batch dispatch
+
+Built-in managed transports provide synchronous `send_batch()`. Pass it
+explicitly to an arbiter to dispatch an already submitted FIFO batch in blocks
+of at most 32 frames, without waiting to collect additional requests:
+
+```python
+arbiter = TransmitArbiter(
+    transport.send,
+    dispatch_batch=transport.send_batch,
+    mode=TransmitMode.CALLER,
+)
+arbiter.open(generation=transport.get_health().generation)
+receipt = arbiter.submit_fifo_batch(frames, endpoint_id="arm")
+arbiter.drain()
+receipt.result(timeout=0.1)
+```
+
+A native-capable CAN FD backend makes two calls for 51 frames (32 + 19).
+Single frames retain the single-send path. Dispatchers/backends without native
+batching send frames individually; existing arbiters without `dispatch_batch`
+keep their current path. Third-party `MessageTransport` and `CANFDBackend`
+implementations do not need new methods. Existing arm/hand wrappers need a
+separate explicit integration to use this capability.
+
+Every block checks `expected_generation`; open the arbiter using the same
+transport's current generation. Shutdown drains the current physical call and
+cancels the suffix between calls. It cannot retract an entire block already
+given to the driver. Per-frame fallback can stop between completed frames.
+The deadline is still checked only before the whole FIFO batch starts.
+The existing consecutive physical-error threshold counts backend calls, not
+individual frames inside a native block.
+
+`sent_frames` is the confirmed successful prefix. A short or failed native
+block adds no confirmed frames even when it had physical effects. Neither that
+block nor its suffix is replayed automatically; this count is not a safe replay
+offset. Health counters and progress are committed before receipt completion.
+A later process interrupt preserves a fully confirmed success, propagates
+unchanged, and terminates other unsent work.
+
+Direct `transport.send_batch(messages)` accepts 1..32 frames. Oversized
+iterators consume at most 33 items before rejection; empty batches are rejected.
+Its optional `on_progress(count)` callback synchronously transfers this block's
+confirmed progress outside I/O and state locks. It must be lightweight and
+accept repeated cumulative counts; raising stops remaining frames. A custom
+arbiter callback has the signature
+`callback(messages, *, expected_generation, on_progress) -> BatchSendReceipt`.
+A complete progress count does not override an invalid or failed returned
+receipt; those errors remain observable on the FIFO batch receipt.
 `BatchSendReceipt.sent_frames` reports the successful prefix if physical I/O
 stops the unsent suffix. Admission is atomic; physical execution and device
 acknowledgement are not.
