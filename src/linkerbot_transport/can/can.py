@@ -18,6 +18,7 @@ from linkerbot_transport._python_can import (
     rollback_bus_open,
     validate_channel,
 )
+from linkerbot_transport._worker import WorkerThread
 from linkerbot_transport.errors import (
     ClosedError,
     ErrorCode,
@@ -127,10 +128,10 @@ class CANMessageDispatcher:
         self._transmit_lock = threading.Lock()
         self._consecutive_send_errors = 0
         self._immediate_dispatch = threading.local()
-        self._recv_thread: threading.Thread = threading.Thread(
+        self._recv_thread = WorkerThread(
             target=self._recv_loop, daemon=True, name="CANMessageDispatcher.recv_loop"
         )
-        self._send_thread: threading.Thread = threading.Thread(
+        self._send_thread = WorkerThread(
             target=self._send_loop, daemon=True, name="CANMessageDispatcher.send_loop"
         )
         # Set up all cleanup state before acquiring the physical resource.
@@ -288,6 +289,7 @@ class CANMessageDispatcher:
                 self._transmit(
                     lambda: self._bus.send(queued.message, timeout=self.SEND_TIMEOUT_S),
                     "CAN background send failed",
+                    receipts=(queued.receipt,),
                 )
                 self._receipts.succeed(queued.receipt)
                 remaining = deadline - time.monotonic()
@@ -378,12 +380,23 @@ class CANMessageDispatcher:
             lambda: self._bus.send(msg, timeout=self.SEND_TIMEOUT_S), "CAN send failed"
         )
 
-    def _transmit(self, send: Callable[[], None], operation: str) -> None:
+    def _transmit(
+        self,
+        send: Callable[[], None],
+        operation: str,
+        *,
+        receipts: tuple[SendReceipt, ...] = (),
+    ) -> None:
         fatal_error = None
         try:
             with self._transmit_lock:
                 with self._error_lock:
                     self._raise_if_cannot_send_locked()
+                    for receipt in receipts:
+                        if not receipt._claim():
+                            raise ClosedError(
+                                "queued send completed before transport claim"
+                            )
                 try:
                     send()
                 except Exception as error:
@@ -533,10 +546,9 @@ class CANMessageDispatcher:
     def _join_worker_threads(self, current: threading.Thread) -> list[threading.Thread]:
         running_threads: list[threading.Thread] = []
         for thread in (self._recv_thread, self._send_thread):
-            if thread is current or not thread.is_alive():
+            if thread is current or thread.ident is None:
                 continue
-            thread.join(timeout=THREAD_JOIN_TIMEOUT_S)
-            if thread.is_alive():
+            if not thread.exited.wait(timeout=THREAD_JOIN_TIMEOUT_S):
                 running_threads.append(thread)
         return running_threads
 

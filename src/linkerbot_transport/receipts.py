@@ -234,6 +234,7 @@ class BatchSendReceipt(SendReceipt):
 
 
 _UNRESOLVED = object()
+_SUPERSEDED = object()
 
 
 class _ReceiptTracker:
@@ -268,6 +269,20 @@ class _ReceiptTracker:
         with self._lock:
             if self._pending.get(receipt, _UNRESOLVED) is _UNRESOLVED:
                 self._pending[receipt] = None
+
+    def register_superseded(self, receipt: SendReceipt) -> None:
+        """Retain replacement as an immutable fact before queue ownership moves."""
+        with self._lock:
+            if self._pending.get(receipt, _UNRESOLVED) is _UNRESOLVED:
+                self._pending[receipt] = _SUPERSEDED
+
+    def supersede(self, receipt: SendReceipt) -> None:
+        self.register_superseded(receipt)
+        self._publish_many((receipt,))
+
+    def is_superseded(self, receipt: SendReceipt) -> bool:
+        with self._lock:
+            return self._pending.get(receipt) is _SUPERSEDED
 
     def has_pending(self) -> bool:
         with self._lock:
@@ -375,7 +390,9 @@ class _ReceiptTracker:
                     return
                 self._publishers[receipt] = publisher
             if not receipt.done():
-                if error is None:
+                if error is _SUPERSEDED:
+                    receipt._supersede()
+                elif error is None:
                     receipt._dispatch()
                 else:
                     assert isinstance(error, BaseException)

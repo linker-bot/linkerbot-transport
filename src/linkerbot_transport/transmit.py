@@ -12,6 +12,7 @@ from enum import Enum
 from itertools import chain, islice
 from typing import Generic, Protocol, TypeVar
 
+from ._worker import WorkerThread
 from .contracts import _MAX_SEND_BATCH_FRAMES
 from .errors import (
     ClosedError,
@@ -204,7 +205,7 @@ class TransmitArbiter(Generic[MessageT]):
         self._fifo: dict[Hashable, deque[_PendingSend[MessageT]]] = defaultdict(deque)
         self._fifo_size = 0
         self._in_flight: _PendingSend[MessageT] | None = None
-        self._worker: threading.Thread | None = None
+        self._worker: WorkerThread | None = None
         self._draining_thread_id: int | None = None
         self._accepting = False
         self._generation = 0
@@ -232,7 +233,7 @@ class TransmitArbiter(Generic[MessageT]):
                 raise DeviceNotReadyError(
                     "transmit arbiter is already open for another generation"
                 )
-            if self._worker is not None and self._worker.is_alive():
+            if self._worker is not None and not self._worker.exited.is_set():
                 raise DeviceNotReadyError("transmit arbiter is still closing")
             if self._draining_thread_id is not None:
                 raise DeviceNotReadyError("transmit arbiter is still draining")
@@ -246,7 +247,7 @@ class TransmitArbiter(Generic[MessageT]):
             self._accepting = True
             if self._mode is TransmitMode.CALLER:
                 return
-            worker = threading.Thread(
+            worker = WorkerThread(
                 target=self._run,
                 daemon=True,
                 name="LinkerbotTransmitArbiter.tx",
@@ -255,8 +256,10 @@ class TransmitArbiter(Generic[MessageT]):
             try:
                 worker.start()
             except BaseException:
-                self._worker = None
+                # start() can raise after OS creation, even before ident is
+                # visible. Keep the exit responsibility and forbid reopening.
                 self._accepting = False
+                self._condition.notify_all()
                 raise
 
     def close(self) -> None:
@@ -446,6 +449,7 @@ class TransmitArbiter(Generic[MessageT]):
                         counts[endpoint] = counts.get(endpoint, 0) + 1
                     self._latest_endpoint_counts = counts
                 else:
+                    self._cleanup_receipts.register_superseded(previous.receipt)
                     self._latest[latest_key] = pending
                     superseded = previous.receipt
                     self._superseded += 1
@@ -456,7 +460,7 @@ class TransmitArbiter(Generic[MessageT]):
             self._condition.notify()
 
         if superseded is not None:
-            superseded._supersede()
+            self._cleanup_receipts.supersede(superseded)
         return receipt
 
     def drain(self) -> None:
@@ -549,6 +553,7 @@ class TransmitArbiter(Generic[MessageT]):
                 monotonic=self._monotonic,
             )
             self._next_sequence += 1
+            self._cleanup_receipts.register_superseded(previous.receipt)
             self._latest[latest_key] = _PendingSend(
                 message=message,
                 options=options,
@@ -560,8 +565,7 @@ class TransmitArbiter(Generic[MessageT]):
             self._superseded += 1
             self._condition.notify()
 
-        if not superseded._supersede():
-            raise RuntimeError("pending latest send was claimed outside arbiter lock")
+        self._cleanup_receipts.supersede(superseded)
         return receipt
 
     def submit_fifo(
@@ -595,7 +599,7 @@ class TransmitArbiter(Generic[MessageT]):
                 in_flight = None
             running = self._accepting and (
                 self._mode is TransmitMode.CALLER
-                or (worker is not None and worker.is_alive())
+                or (worker is not None and not worker.exited.is_set())
             )
             return TransmitHealth(
                 running=running,
@@ -622,7 +626,7 @@ class TransmitArbiter(Generic[MessageT]):
             draining_thread_id = self._draining_thread_id
             if (
                 not self._accepting
-                and (worker is None or not worker.is_alive())
+                and (worker is None or worker.exited.is_set())
                 and draining_thread_id is None
                 and not self._has_pending_locked()
                 and not self._cleanup_receipts.has_pending()
@@ -652,8 +656,7 @@ class TransmitArbiter(Generic[MessageT]):
 
         if worker is None or worker is threading.current_thread():
             return
-        worker.join(timeout=self._join_timeout_s)
-        if worker.is_alive():
+        if not worker.exited.wait(timeout=self._join_timeout_s):
             raise TimeoutError("transmit arbiter worker did not stop in time")
         with self._condition:
             if self._worker is worker:
@@ -755,6 +758,21 @@ class TransmitArbiter(Generic[MessageT]):
         return None
 
     def _dispatch_claimed(self, job: _PendingSend[MessageT]) -> None:
+        # Replacement may have committed its outcome just before a caller
+        # interrupt prevented the queue-slot update. Such a job must never
+        # become physical work when a worker later encounters the old slot.
+        if (
+            job.options.policy is SendPolicy.LATEST
+            and self._cleanup_receipts.is_superseded(job.receipt)
+        ):
+            try:
+                self._cleanup_receipts.supersede(job.receipt)
+            finally:
+                with self._condition:
+                    if job.receipt.done() and self._in_flight is job:
+                        self._in_flight = None
+                    self._condition.notify_all()
+            return
         failure: BaseException | None = None
         interrupted: BaseException | None = None
         dispatched = False
@@ -931,6 +949,10 @@ class TransmitArbiter(Generic[MessageT]):
             if not queue:
                 del self._fifo[options.endpoint_id]
 
+        if options.policy is SendPolicy.LATEST and self._cleanup_receipts.is_superseded(
+            job.receipt
+        ):
+            return job
         if not job.receipt._claim():
             raise RuntimeError("pending send completed before transport claim")
         self._service_sequence += 1

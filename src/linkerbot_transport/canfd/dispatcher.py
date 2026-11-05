@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from linkerbot_transport._worker import WorkerThread
 from linkerbot_transport.contracts import _MAX_SEND_BATCH_FRAMES
 from linkerbot_transport.errors import (
     ClosedError,
@@ -144,10 +145,10 @@ class CANFDMessageDispatcher:
         self._transmit_lock = threading.Lock()
         self._consecutive_send_errors = 0
         self._immediate_dispatch = threading.local()
-        self._recv_thread = threading.Thread(
+        self._recv_thread = WorkerThread(
             target=self._recv_loop, daemon=True, name="CANFDMessageDispatcher.recv_loop"
         )
-        self._send_thread = threading.Thread(
+        self._send_thread = WorkerThread(
             target=self._send_loop, daemon=True, name="CANFDMessageDispatcher.send_loop"
         )
         try:
@@ -314,6 +315,7 @@ class CANFDMessageDispatcher:
                     self._transmit(
                         lambda: send_batch([queued.message for queued in batch]),
                         "CANFD background send failed",
+                        receipts=tuple(queued.receipt for queued in batch),
                     )
                 else:
                     # Either backend lacks batch support, or only one frame
@@ -321,6 +323,7 @@ class CANFDMessageDispatcher:
                     self._transmit(
                         lambda: self._interface.send(first.message),
                         "CANFD background send failed",
+                        receipts=tuple(queued.receipt for queued in batch),
                     )
                 consecutive_errors = 0
                 self._receipts.succeed_many(tuple(queued.receipt for queued in batch))
@@ -442,12 +445,23 @@ class CANFDMessageDispatcher:
                 self.send_now(message)
                 on_progress(count)
 
-    def _transmit(self, send: Callable[[], None], operation: str) -> None:
+    def _transmit(
+        self,
+        send: Callable[[], None],
+        operation: str,
+        *,
+        receipts: tuple[CANFDSendReceipt, ...] = (),
+    ) -> None:
         fatal_error = None
         try:
             with self._transmit_lock:
                 with self._error_lock:
                     self._raise_if_cannot_send_locked()
+                    for receipt in receipts:
+                        if not receipt._claim():
+                            raise ClosedError(
+                                "queued send completed before transport claim"
+                            )
                 try:
                     send()
                 except Exception as error:
@@ -565,10 +579,9 @@ class CANFDMessageDispatcher:
     def _join_worker_threads(self, current: threading.Thread) -> list[threading.Thread]:
         running_threads: list[threading.Thread] = []
         for thread in (self._send_thread, self._recv_thread):
-            if thread is current or not thread.is_alive():
+            if thread is current or thread.ident is None:
                 continue
-            thread.join(timeout=THREAD_JOIN_TIMEOUT_S)
-            if thread.is_alive():
+            if not thread.exited.wait(timeout=THREAD_JOIN_TIMEOUT_S):
                 running_threads.append(thread)
         return running_threads
 

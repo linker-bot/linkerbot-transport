@@ -342,3 +342,13 @@ Use `0x0C` for FD with BRS when the device supports it. `None` inherits the
 backend mode and keeps BRS disabled for SocketCAN. `dlc` is the protocol encoding
 `0..15`; conversion to data-field length and zero padding happen at the backend
 boundary. Classic frames carry at most eight data bytes.
+
+Worker shutdown uses an explicit exit handoff after target cleanup, rather than
+`Thread.is_alive()` or an interrupted `join()` result. An arbiter whose start
+is interrupted keeps its worker reference and rejects reopening until that
+worker has exited; a close timeout retains that responsibility. An uncertain
+start with no observed exit remains unresolved, rather than authorizing a
+second transmitter. Superseded latest receipts retain their recorded outcome
+if publication is interrupted, and `close()` retries publication. Low-level
+queued classic and FD sends record claim time/order after transmit admission
+and before physical I/O, including failed attempts and every frame in a batch.
