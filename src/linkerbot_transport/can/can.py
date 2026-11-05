@@ -1,3 +1,4 @@
+import builtins
 import logging
 import queue
 import threading
@@ -609,4 +610,6 @@ def _send_error(error: BaseException, operation: str) -> LinkerbotError:
         return error
     if isinstance(error, (ValueError, TypeError)):
         return ValidationError(f"{operation}: {error}", cause=error)
+    if isinstance(error, (can.CanTimeoutError, builtins.TimeoutError)):
+        return TimeoutError(f"{operation}: {error}", cause=error)
     return TransportError(f"{operation}: {error}", cause=error)

@@ -184,18 +184,26 @@ but cannot reset the replacement connection's error count or transmit timestamp.
 backend accepted the frame, not that the device executed it:
 
 ```python
-from linkerbot_transport.errors import TimeoutError, TransportError
+from concurrent.futures import TimeoutError as FutureWaitTimeout
+from linkerbot_transport.errors import TimeoutError as SendTimeout, TransportError
 
 receipt = transport.send(message)
 try:
     result = receipt.result(timeout=0.1)
-except TimeoutError:
-    # The bounded wait ended; the receipt may complete later.
+except SendTimeout:
+    # The backend send timed out; the physical outcome may be unknown.
+    ...
+except FutureWaitTimeout:
+    # Only the wait ended; the receipt may complete later. Do not replay it.
     ...
 except TransportError:
     # The backend rejected or failed the send.
     ...
 ```
+
+A Future wait timeout does not cancel the send. This wait limit does not bound
+the synchronous backend call inside `transport.send()`. Catch the SDK send
+timeout first: on newer Python versions it also inherits the standard timeout.
 
 Successful results report `SendOutcome.DISPATCHED` and generation/timestamp
 metadata. A replaced latest target reports `SendOutcome.SUPERSEDED`; a physical

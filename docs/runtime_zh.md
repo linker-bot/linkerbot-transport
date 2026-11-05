@@ -134,18 +134,25 @@ DLC 选择的数据字段长度计算，不包含仲裁、CRC、位填充和帧�
 `transport.send()` 返回 `SendReceipt`。完成表示物理后端已接收帧，不表示设备已执行：
 
 ```python
-from linkerbot_transport.errors import TimeoutError, TransportError
+from concurrent.futures import TimeoutError as FutureWaitTimeout
+from linkerbot_transport.errors import TimeoutError as SendTimeout, TransportError
 
 receipt = transport.send(message)
 try:
     result = receipt.result(timeout=0.1)
-except TimeoutError:
-    # 有界等待结束，回执之后仍可能完成。
+except SendTimeout:
+    # 后端发送超时，物理结果可能未知。
+    ...
+except FutureWaitTimeout:
+    # 仅等待期限耗尽，回执之后仍可能完成；不要重放。
     ...
 except TransportError:
     # 后端拒绝或发送失败。
     ...
 ```
+
+Future 等待超时不会取消发送，也不能限制 `transport.send()` 内部同步后端调用的总时长。
+必须先捕获 SDK 发送超时：在较新的 Python 版本中它也继承标准库超时类型。
 
 成功结果为 `SendOutcome.DISPATCHED`，带连接代次和时间戳；被替换的 latest 目标为
 `SendOutcome.SUPERSEDED`；物理失败为 `SendOutcome.FAILED` 并抛出稳定传输异常。停止

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import math
 import threading
 from collections.abc import Callable, Mapping
@@ -19,7 +20,12 @@ from linkerbot_transport._python_can import (
     rollback_bus_open,
     validate_channel,
 )
-from linkerbot_transport.errors import LinkerbotError, TransportError, ValidationError
+from linkerbot_transport.errors import (
+    LinkerbotError,
+    TimeoutError,
+    TransportError,
+    ValidationError,
+)
 
 from .types import CANFDMessage, dlc_to_length, length_to_dlc
 
@@ -214,6 +220,10 @@ class PythonCANFDBackend:
                 ),
                 timeout=timeout_ms / 1000,
             )
+        except (can.CanTimeoutError, builtins.TimeoutError) as error:
+            raise TimeoutError(
+                f"{self._interface} CAN FD send timed out: {error}", cause=error
+            ) from error
         except (can.CanError, OSError) as error:
             raise TransportError(
                 f"{self._interface} CAN FD send failed: {error}", cause=error
