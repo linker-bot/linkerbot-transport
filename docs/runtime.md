@@ -65,9 +65,16 @@ replacement entry.
 
 If `acquire()` raises before returning a lease, call `pool.close_idle(key)` to
 retry cleanup for that key. It closes only a retained connection with zero active
-leases, under the same lock as `acquire()`, without reopening the channel. Missing
+leases, serialized with `acquire()` for that key, without reopening the channel. Missing
 keys and connections with active leases are left untouched. Close errors propagate
 and leave the entry available for another cleanup or recovery attempt.
+
+Pool factory/open/recover/close operations run outside the metadata lock; cached
+pool queries and unrelated keys continue while one channel is closing. Each
+lease has its own reference token, so an interrupted release can be retried
+without consuming another lease. An interrupted acquire that returns no handle
+does not leave an active reference; an idle retained connection still needs
+`close_idle()` or recovery.
 
 ## Exact receive routes
 
@@ -116,6 +123,14 @@ notifications. The callback runs synchronously on the receiving or terminating
 thread, must return immediately, and must not perform protocol I/O. It is also
 called when the route closes or aborts. Notifications run outside the Transport
 and Router state locks, so callbacks may read their cached `get_health()` snapshots.
+They may also read pool metadata and unregister routes. A callback does not wait
+for another active notifier: that notifier attempts its terminal edge on return.
+Do not acquire or clean up a pool key whose lifecycle is waiting for the callback.
+Terminal notification attempts are not replayed after a callback interrupt,
+because its side effects may already have happened. Other routes are still
+notified before the original interrupt propagates; an interruption before an
+attempt leaves retry responsibility in the router. Retry interrupted router or
+subscription close before opening a new router generation.
 
 `RoutedMessage` carries a monotonic receive timestamp, connection generation and
 per-generation sequence. A full inbox drops the newly received frame. Route
