@@ -29,7 +29,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -76,7 +76,7 @@ _dependency_load_lock = threading.Lock()
 _dependency_preload_attempted: set[str] = set()
 _dependency_handle_cache: dict[str, Any] = {}
 _lifecycle_lock = threading.Lock()
-_lifecycle_refcount: dict[str, int] = {}
+_lifecycle_references: dict[str, set[object]] = {}
 _lifecycle_lib: dict[str, Any] = {}
 # Scanning can replace vendor-global channel tables. Coordinate it with opens
 # and closes, and reject public enumeration while channels still own handles.
@@ -89,7 +89,12 @@ _finalize_safe = True
 @dataclass
 class _LifecycleReference:
     key: str
-    released: bool = False
+    owners: set[object]
+    token: object = field(default_factory=object)
+
+    @property
+    def released(self) -> bool:
+        return self.token not in self.owners
 
 
 def _canonical_library_key(candidate: str | Path) -> str:
@@ -178,8 +183,8 @@ def _lifecycle_acquire(lib: Any) -> _LifecycleReference | None:
         return None
     key = _library_key(lib)
     with _lifecycle_lock:
-        count = _lifecycle_refcount.get(key, 0)
-        if count == 0:
+        owners = _lifecycle_references.get(key)
+        if not owners:
             pending = _lifecycle_lib.get(key)
             if pending is not None:
                 error = _exit_library(pending)
@@ -190,8 +195,12 @@ def _lifecycle_acquire(lib: Any) -> _LifecycleReference | None:
             if status != CANFD_STATUS_OK:
                 raise TransportError(f"LibCANbus_Init failed with status {status}")
             _lifecycle_lib[key] = lib
-        _lifecycle_refcount[key] = count + 1
-        return _LifecycleReference(key)
+        if owners is None:
+            owners = set()
+            _lifecycle_references[key] = owners
+        ref = _LifecycleReference(key, owners)
+        owners.add(ref.token)
+        return ref
 
 
 @contextmanager
@@ -225,16 +234,15 @@ def _lifecycle_release(
         return
     with _close_lock_before(_lifecycle_lock, deadline, "library lifecycle"):
         key = ref.key
-        count = _lifecycle_refcount.get(key, 0)
-        if not ref.released:
-            ref.released = True
-            count = max(0, count - 1)
-            if count:
-                _lifecycle_refcount[key] = count
-            else:
-                _lifecycle_refcount.pop(key, None)
-        if count > 0:
-            return
+        owners = _lifecycle_references.get(key)
+        if owners is not None and owners is not ref.owners:
+            # A newer Init owns this key; a stale released reference cannot
+            # decrement it or call Exit underneath its active users.
+            return None
+        ref.owners.discard(ref.token)
+        if ref.owners:
+            return None
+        _lifecycle_references.pop(key, None)
         lib = _lifecycle_lib.get(key)
         if lib is None:
             return
@@ -263,7 +271,7 @@ def _exit_library(lib: Any) -> TransportError | None:
 def _lifecycle_snapshot() -> dict[str, int]:
     """Return a copy of the current refcount table (testing helper)."""
     with _lifecycle_lock:
-        return dict(_lifecycle_refcount)
+        return {key: len(owners) for key, owners in _lifecycle_references.items()}
 
 
 class CanFDConfig(ctypes.Structure):

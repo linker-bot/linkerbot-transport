@@ -12,7 +12,7 @@ import can
 from linkerbot_transport._python_can import (
     BusOption,
     ChannelClaim,
-    freeze_bus_options,
+    normalize_channel_options,
     open_bus,
     positive_int,
     rollback_bus_open,
@@ -105,7 +105,9 @@ class CANMessageDispatcher:
         positive_int(bitrate, "bitrate")
         if not isinstance(receive_own_messages, bool):
             raise ValidationError("receive_own_messages must be bool")
-        options = freeze_bus_options(bus_options)
+        interface_name, options = normalize_channel_options(
+            interface_name, interface_type, bus_options
+        )
         self._can_interface = CanInterface(
             interface_name=interface_name, interface_type=interface_type
         )
@@ -511,6 +513,7 @@ class CANMessageDispatcher:
             )
         try:
             if self._shutdown_complete:
+                self._channel_claim.release()
                 return None
             try:
                 self._bus.shutdown()
