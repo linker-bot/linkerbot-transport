@@ -34,7 +34,7 @@ def test_reconfigure_sets_final_fd_state_explicitly(
     monkeypatch, fake_can_bus, initial_fd, requested_fd
 ):
     state = socketcan._LinkState(
-        up=True, fd=initial_fd, bitrate=1_000_000, data_bitrate=5_000_000
+        kind="can", up=True, fd=initial_fd, bitrate=1_000_000, data_bitrate=5_000_000
     )
     commands = []
 
@@ -106,11 +106,12 @@ def _link_show_payload(
             {
                 "flags": ["UP", "LOWER_UP"] if up else [],
                 "linkinfo": {
+                    "info_kind": "can",
                     "info_data": {
                         "ctrlmode": ["FD"] if fd else [],
                         "bittiming": {"bitrate": bitrate},
                         "data_bittiming": {"bitrate": data_bitrate},
-                    }
+                    },
                 },
             }
         ]
@@ -584,3 +585,23 @@ def test_missing_ip_command_raises(fake_can_bus) -> None:
     ):
         with pytest.raises(TransportError, match="iproute2"):
             SocketCANFDBackend(channel="can0")
+
+
+@pytest.mark.parametrize("kind", ["ether", "bridge", "vcan", None])
+@pytest.mark.parametrize("auto_reconfigure", [False, True])
+def test_rejects_non_can_link_before_any_mutation(
+    fake_can_bus, with_ip_present, link_show, kind, auto_reconfigure
+):
+    payload = json.loads(_link_show_payload(bitrate=500_000))
+    if kind is not None:
+        payload[0]["linkinfo"]["info_kind"] = kind
+    else:
+        payload[0]["linkinfo"].pop("info_kind")
+    link_show.show_response = _link_show_proc(stdout=json.dumps(payload))
+
+    with pytest.raises(TransportError, match="not a CAN interface"):
+        SocketCANFDBackend("audit-only", auto_reconfigure=auto_reconfigure)
+
+    assert len(link_show.runs) == 1
+    assert link_show.runs[0][:3] == ["ip", "-d", "-j"]
+    fake_can_bus.send.assert_not_called()
