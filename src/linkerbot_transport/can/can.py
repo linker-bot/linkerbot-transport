@@ -4,6 +4,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -225,8 +226,15 @@ class CANMessageDispatcher:
                         f"is_error_frame={msg.is_error_frame}, "
                         f"timestamp={msg.timestamp}, data={bytes(msg.data).hex()}"
                     )
+                if msg is not None:
+                    try:
+                        _validate_classic_message(msg)
+                    except ValidationError as error:
+                        raise TransportError(
+                            f"invalid classic CAN receive frame: {error}", cause=error
+                        ) from error
                 consecutive_errors = 0
-                if not msg:
+                if msg is None or msg.is_remote_frame:
                     continue
                 if not self._is_running():
                     return
@@ -329,6 +337,10 @@ class CANMessageDispatcher:
                 state.mark_dispatched()
                 state.marked = True
             return SendReceipt.completed()
+        _validate_classic_message(msg)
+        # python-can messages and their data are mutable. The queue owns a
+        # snapshot; later caller mutations must not change an accepted frame.
+        msg = deepcopy(msg)
         if self._send_thread.ident is None:
             self._ensure_send_worker()
         receipt = SendReceipt()
@@ -378,6 +390,7 @@ class CANMessageDispatcher:
         an actual transport call rather than insertion into the asynchronous
         worker queue.
         """
+        _validate_classic_message(msg)
         self._transmit(
             lambda: self._bus.send(msg, timeout=self.SEND_TIMEOUT_S), "CAN send failed"
         )
@@ -576,6 +589,19 @@ class CANMessageDispatcher:
 
 def _error_backoff_s(consecutive_errors: int) -> float:
     return min(ERROR_BACKOFF_BASE_S * consecutive_errors, ERROR_BACKOFF_MAX_S)
+
+
+def _validate_classic_message(message: can.Message) -> None:
+    if not isinstance(message, can.Message):
+        raise ValidationError("classic CAN message must be can.Message")
+    try:
+        message._check()
+        if message.is_fd:
+            raise ValueError("CAN FD frame is not supported on a classic CAN channel")
+    except (ValueError, TypeError) as error:
+        raise ValidationError(
+            f"invalid classic CAN frame: {error}", cause=error
+        ) from error
 
 
 def _send_error(error: BaseException, operation: str) -> LinkerbotError:
