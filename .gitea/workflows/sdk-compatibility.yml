@@ -1,0 +1,88 @@
+name: Shared SDK compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      transport_ref:
+        description: Transport branch, tag or commit
+        default: main
+      hand_ref:
+        description: Hand SDK branch, tag or commit
+        default: main
+      arm_ref:
+        description: Arm SDK branch, tag or commit
+        default: main
+
+jobs:
+  sdk-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONNOUSERSITE: "1"
+      PYTHONPATH: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: linker-bot/linkerbot-transport
+          ref: ${{ github.event_name != 'workflow_dispatch' && github.event.repository.name == 'linkerbot-transport' && github.sha || inputs.transport_ref || 'main' }}
+          path: .ci/transport
+          github-server-url: ${{ github.server_url }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: linker-bot/linkerbot-hand-python
+          ref: ${{ github.event_name != 'workflow_dispatch' && github.event.repository.name == 'linkerbot-hand-python' && github.sha || inputs.hand_ref || 'main' }}
+          path: .ci/hand
+          github-server-url: ${{ github.server_url }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: linker-bot/linkerbot-arm-python
+          ref: ${{ github.event_name != 'workflow_dispatch' && github.event.repository.name == 'linkerbot-arm-python' && github.sha || inputs.arm_ref || 'main' }}
+          path: .ci/arm
+          github-server-url: ${{ github.server_url }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record exact source revisions
+        shell: bash
+        run: |
+          for repo in .ci/transport .ci/hand .ci/arm; do
+            printf '%s ' "$repo"
+            git -C "$repo" rev-parse HEAD
+          done
+      - name: Install the three SDKs in an isolated environment
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/sdk-compatibility"
+          echo "$RUNNER_TEMP/sdk-compatibility/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/sdk-compatibility/bin/python" -m pip install \
+            'pytest>=9.1.1' 'pytest-timeout>=2.4.0' packaging tomli \
+            './.ci/transport[all]' ./.ci/hand './.ci/arm[kinetix]'
+          "$RUNNER_TEMP/sdk-compatibility/bin/python" -m pip check
+      - name: Transport offline regressions
+        working-directory: .ci/transport
+        run: python -m pytest -p pytest_timeout --timeout=60 tests
+      - name: Hand offline regressions
+        if: ${{ !cancelled() }}
+        working-directory: .ci/hand
+        run: python -m pytest -p pytest_timeout --timeout=60 tests/hand
+      - name: Arm offline regressions
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: .ci/arm
+        run: python -m pytest -p pytest_timeout --timeout=60 tests
+      - name: Two hands and two arms on both Arm backends
+        if: ${{ !cancelled() }}
+        working-directory: .ci/transport
+        run: python -m pytest -p pytest_timeout --timeout=60 integration/tests
