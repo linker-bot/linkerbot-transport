@@ -26,12 +26,13 @@ from .errors import (
 from .receipts import BatchSendReceipt, SendOutcome, SendReceipt, _ReceiptTracker
 
 MessageT = TypeVar("MessageT")
+MessageT_contra = TypeVar("MessageT_contra", contravariant=True)
 
 
-class _BatchDispatch(Protocol[MessageT]):
+class _BatchDispatch(Protocol[MessageT_contra]):
     def __call__(
         self,
-        messages: tuple[MessageT, ...],
+        messages: tuple[MessageT_contra, ...],
         *,
         expected_generation: int,
         on_progress: Callable[[int], None],
@@ -798,6 +799,7 @@ class TransmitArbiter(Generic[MessageT]):
                         downstream = self._dispatch(messages[index])
                     else:
                         assert isinstance(job.receipt, BatchSendReceipt)
+                        batch_receipt = job.receipt
                         block = messages[index : index + block_size]
 
                         def record_progress(
@@ -805,7 +807,7 @@ class TransmitArbiter(Generic[MessageT]):
                         ) -> None:
                             if type(count) is not int or not 0 <= count <= size:
                                 raise ValidationError("invalid batch dispatch progress")
-                            job.receipt._set_sent_frames(offset + count)
+                            batch_receipt._set_sent_frames(offset + count)
                             if count < size:
                                 with self._condition:
                                     if not self._accepting:
@@ -832,13 +834,16 @@ class TransmitArbiter(Generic[MessageT]):
                         result = downstream.result()
                     finally:
                         if batch_dispatch is not None:
-                            job.receipt._set_sent_frames(index + downstream.sent_frames)
+                            assert isinstance(downstream, BatchSendReceipt)
+                            batch_receipt._set_sent_frames(
+                                index + downstream.sent_frames
+                            )
                     if result.outcome is not SendOutcome.DISPATCHED:
                         raise TransportError(
                             f"downstream send ended as {result.outcome.value}"
                         )
                     if batch_dispatch is not None:
-                        if job.receipt.sent_frames != index + len(block):
+                        if batch_receipt.sent_frames != index + len(block):
                             raise TransportError(
                                 "batch dispatch did not confirm all frames"
                             )

@@ -19,6 +19,7 @@ from linkerbot_transport.errors import (
     TimeoutError,
     TransportError,
     ValidationError,
+    normalize_error,
 )
 from linkerbot_transport.receipts import SendReceipt, _ReceiptTracker
 
@@ -169,6 +170,10 @@ class CANFDMessageDispatcher:
                     setattr(cleanup_error, "_failed_dispatcher", self)
                     raise cleanup_error from error
             raise
+
+    @property
+    def bus_errors(self) -> int | None:
+        return getattr(self._interface, "bus_errors", None) if self._running else None
 
     @property
     def interface(self) -> CANFDBackend:
@@ -648,4 +653,5 @@ def _send_error(error: BaseException, operation: str) -> LinkerbotError:
         return error
     if isinstance(error, (ValueError, TypeError)):
         return ValidationError(f"{operation}: {error}", cause=error)
-    return TransportError(f"{operation}: {error}", cause=error)
+    classified = normalize_error(error)
+    return type(classified)(f"{operation}: {error}", cause=error)

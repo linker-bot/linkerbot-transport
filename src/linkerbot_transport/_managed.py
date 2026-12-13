@@ -485,6 +485,7 @@ class ManagedMessageTransport(Generic[MessageT]):
                 tx_frames=self._tx_frames,
                 tx_bytes=self._tx_bytes,
                 rx_bytes=self._rx_bytes,
+                bus_errors=getattr(self._dispatcher, "bus_errors", None),
             )
 
     def _on_message(self, token: object, generation: int, message: MessageT) -> None:
