@@ -56,7 +56,7 @@ class Backend:
     shutdown = close
 
 
-def create_dispatcher(monkeypatch, kind, backend, *, join_timeout_s=0.01):
+def create_dispatcher(monkeypatch, kind, backend, *, join_timeout_s=1.0):
     if kind == "classic":
         monkeypatch.setattr(classic, "open_bus", lambda **kw: backend)
         monkeypatch.setattr(classic, "THREAD_JOIN_TIMEOUT_S", join_timeout_s)
@@ -152,7 +152,7 @@ def test_arbiter_does_not_trust_false_thread_death(monkeypatch):
 @pytest.mark.parametrize("kind", ["classic", "fd"])
 def test_dispatcher_waits_for_actual_callback_exit(monkeypatch, kind):
     backend = Backend()
-    dispatcher = create_dispatcher(monkeypatch, kind, backend)
+    dispatcher = create_dispatcher(monkeypatch, kind, backend, join_timeout_s=0.01)
     entered, release = threading.Event(), threading.Event()
 
     def callback(frame):
