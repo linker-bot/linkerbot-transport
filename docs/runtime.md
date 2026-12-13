@@ -343,6 +343,22 @@ stop admission and terminate unsent receipts before propagating to the caller.
 The batch receipt keeps its successfully dispatched prefix. Reopening starts a
 new generation without replaying abandoned commands.
 
+## Cached bus-error statistics
+
+`TransportHealth.bus_errors` is the SocketCAN kernel interface's cumulative
+`can_device_stats.bus_error`, or `None` when unavailable. Classic CAN and CAN FD
+use the same source. The existing receive worker refreshes it about once per
+second using nonblocking Netlink; health reads only access the cache. No CAN
+query, subprocess or extra thread is involved. Startup, sampling failure and
+backends without equivalent statistics (including MiniCANFD) return `None`.
+This count is scoped to the kernel interface lifetime, may reset independently
+of transport generations, and includes other devices on a shared interface.
+A driver-reported zero does not establish that the driver records every error.
+TEC/REC and generic packet drops are not substituted for this counter.
+
+Unknown software exceptions retain the `internal` category and their original
+cause; recognized driver I/O errors still use `transport` or `timeout`.
+
 ## CAN FD frame values
 
 `CANFDMessage.frame_type` defaults to `0x04` (FD without bit-rate switching).

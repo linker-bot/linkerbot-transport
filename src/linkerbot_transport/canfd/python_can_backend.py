@@ -20,6 +20,7 @@ from linkerbot_transport._python_can import (
     rollback_bus_open,
     validate_channel,
 )
+from linkerbot_transport._socketcan_statistics import socketcan_statistics
 from linkerbot_transport.errors import (
     LinkerbotError,
     TimeoutError,
@@ -136,6 +137,7 @@ class PythonCANFDBackend:
         self._interface = interface
         self._lock = threading.Lock()
         self._closed = False
+        self._statistics = None
         self._pending_receive_error: Exception | None = None
         self._claim = ChannelClaim(
             interface,
@@ -152,6 +154,7 @@ class PythonCANFDBackend:
         try:
             if prepare is not None:
                 prepare()
+            self._statistics = socketcan_statistics(interface, channel)
             kwargs: dict[str, Any] = dict(options)
             if timing_values:
                 kwargs["timing"] = restore_fd_timing(timing_values)
@@ -165,8 +168,14 @@ class PythonCANFDBackend:
                 **kwargs,
             )
         except BaseException as error:
+            if self._statistics is not None:
+                self._statistics.close()
             rollback_bus_open(error, self._claim)
             raise
+
+    @property
+    def bus_errors(self) -> int | None:
+        return None if self._statistics is None else self._statistics.bus_errors
 
     @property
     def channel(self) -> str:
@@ -240,6 +249,8 @@ class PythonCANFDBackend:
             error = self._pending_receive_error
             self._pending_receive_error = None
             raise error
+        if self._statistics is not None:
+            self._statistics.poll()
         result = []
         # One blocking wait followed by a bounded, nonblocking drain. Remote
         # frames have no device payload; bus errors must not look like replies.
@@ -273,6 +284,8 @@ class PythonCANFDBackend:
 
     def close(self) -> None:
         with self._lock:
+            if self._statistics is not None:
+                self._statistics.close()
             if self._closed:
                 self._claim.release()
                 return

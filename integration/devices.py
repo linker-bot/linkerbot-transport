@@ -305,8 +305,12 @@ class FourDevices:
                 assert stage in (CommandStage.DISPATCHED, CommandStage.ACKNOWLEDGED), (
                     stage
                 )
+                previous = device.get_snapshot().angles
+                previous_sequence = (
+                    previous.meta.sequence if previous is not None else 0
+                )
                 result = device.get_angles(timeout=3)
-                assert result.meta.valid
+                assert result.meta.sequence > previous_sequence
                 assert result.raw == target, (name, result.raw, target)
                 wait_until(
                     lambda: target in self.peers[name].command_log(),

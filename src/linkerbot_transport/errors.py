@@ -93,7 +93,17 @@ def normalize_error(error: BaseException) -> LinkerbotError:
         return error
     if isinstance(error, builtins.TimeoutError):
         return TimeoutError(str(error), cause=error)
-    return TransportError(str(error), cause=error)
+    if isinstance(error, OSError):
+        return TransportError(str(error), cause=error)
+    # python-can is optional; load its explicit I/O hierarchy only on error.
+    try:
+        from can import CanError
+    except ImportError:
+        pass
+    else:
+        if isinstance(error, CanError):
+            return TransportError(str(error), cause=error)
+    return LinkerbotError(str(error), cause=error)
 
 
 __all__ = [
