@@ -150,7 +150,7 @@ def test_availability_notifier_wakes_consumer_on_router_abort() -> None:
     available = threading.Event()
     route = router.subscribe(9, on_available=available.set)
 
-    router.abort(RuntimeError("bus disconnected"))
+    router.abort(OSError("bus disconnected"))
 
     assert available.wait(timeout=1.0)
     with pytest.raises(TransportError, match="bus disconnected"):

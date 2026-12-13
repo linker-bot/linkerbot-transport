@@ -20,6 +20,7 @@ from linkerbot_transport._python_can import (
     rollback_bus_open,
     validate_channel,
 )
+from linkerbot_transport._socketcan_statistics import socketcan_statistics
 from linkerbot_transport._worker import WorkerThread
 from linkerbot_transport.errors import (
     ClosedError,
@@ -139,6 +140,7 @@ class CANMessageDispatcher:
             target=self._send_loop, daemon=True, name="CANMessageDispatcher.send_loop"
         )
         # Set up all cleanup state before acquiring the physical resource.
+        self._statistics = None
         self._channel_claim = ChannelClaim(
             interface_type,
             interface_name,
@@ -158,6 +160,7 @@ class CANMessageDispatcher:
             rollback_bus_open(error, self._channel_claim)
             raise
         try:
+            self._statistics = socketcan_statistics(interface_type, interface_name)
             self._recv_thread.start()
             if start_send_worker:
                 self._send_thread.start()
@@ -178,6 +181,14 @@ class CANMessageDispatcher:
                     setattr(cleanup_error, "_failed_dispatcher", self)
                     raise cleanup_error from error
             raise
+
+    @property
+    def bus_errors(self) -> int | None:
+        return (
+            None
+            if self._statistics is None or not self._running
+            else self._statistics.bus_errors
+        )
 
     @property
     def can_interface(self) -> CanInterface:
@@ -218,6 +229,8 @@ class CANMessageDispatcher:
         consecutive_errors = 0
         while self._is_running():
             try:
+                if self._statistics is not None:
+                    self._statistics.poll()
                 msg = self._bus.recv(timeout=0.01)
                 if msg is not None and msg.is_error_frame:
                     raise TransportError(
@@ -484,6 +497,8 @@ class CANMessageDispatcher:
         self._receipts.fail_all(
             ClosedError("CAN dispatcher stopped before queued send completed")
         )
+        if self._statistics is not None:
+            self._statistics.close()
         with self._subscribers_lock:
             self._subscribers.clear()
         current = threading.current_thread()
@@ -612,4 +627,6 @@ def _send_error(error: BaseException, operation: str) -> LinkerbotError:
         return ValidationError(f"{operation}: {error}", cause=error)
     if isinstance(error, (can.CanTimeoutError, builtins.TimeoutError)):
         return TimeoutError(f"{operation}: {error}", cause=error)
-    return TransportError(f"{operation}: {error}", cause=error)
+    if isinstance(error, (can.CanError, OSError)):
+        return TransportError(f"{operation}: {error}", cause=error)
+    return LinkerbotError(f"{operation}: {error}", cause=error)

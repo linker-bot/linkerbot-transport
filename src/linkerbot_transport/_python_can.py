@@ -60,7 +60,7 @@ def validate_channel(channel: str, interface: str) -> None:
         raise ValidationError("interface must be a non-empty string")
 
 
-def positive_int(value: int, name: str) -> None:
+def positive_int(value: object, name: str) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValidationError(f"{name} must be a positive int")
 
