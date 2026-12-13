@@ -56,14 +56,14 @@ class Backend:
     shutdown = close
 
 
-def create_dispatcher(monkeypatch, kind, backend):
+def create_dispatcher(monkeypatch, kind, backend, *, join_timeout_s=0.01):
     if kind == "classic":
         monkeypatch.setattr(classic, "open_bus", lambda **kw: backend)
-        monkeypatch.setattr(classic, "THREAD_JOIN_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(classic, "THREAD_JOIN_TIMEOUT_S", join_timeout_s)
         return classic.CANMessageDispatcher(
             "worker-ownership", "virtual", start_send_worker=False
         )
-    monkeypatch.setattr(flexible, "THREAD_JOIN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(flexible, "THREAD_JOIN_TIMEOUT_S", join_timeout_s)
     return flexible.CANFDMessageDispatcher(interface=backend, start_send_worker=False)
 
 
@@ -213,8 +213,13 @@ def test_superseded_receipt_survives_interrupted_publication(monkeypatch, replac
 def test_queued_receipts_are_claimed_before_physical_io(monkeypatch, kind, fail):
     backend = Backend()
     backend.fail = fail
+    # This test verifies receipt handoff, not the short shutdown deadline used
+    # by the lifecycle tests. Let released workers exit on Windows runners.
     dispatcher = create_dispatcher(
-        monkeypatch, "classic" if kind == "classic" else "fd", backend
+        monkeypatch,
+        "classic" if kind == "classic" else "fd",
+        backend,
+        join_timeout_s=1.0,
     )
     message = (
         can.Message(arbitration_id=1) if kind == "classic" else CANFDMessage(1, b"")
