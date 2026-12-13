@@ -580,7 +580,7 @@ class CANMessageDispatcher:
         for thread in (self._recv_thread, self._send_thread):
             if thread is current or thread.ident is None:
                 continue
-            if not thread.exited.wait(timeout=THREAD_JOIN_TIMEOUT_S):
+            if not thread.wait_exited(timeout=THREAD_JOIN_TIMEOUT_S):
                 running_threads.append(thread)
         return running_threads
 

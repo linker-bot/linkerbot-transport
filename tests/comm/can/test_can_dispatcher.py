@@ -2,6 +2,7 @@ import math
 import queue
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import can
@@ -86,9 +87,9 @@ def test_send_pacing_sleeps_instead_of_busy_wait(
         original_sleep(duration)
 
     monkeypatch.setattr(
-        "linkerbot_transport.can.can.time.monotonic", lambda: next(clock)
+        "linkerbot_transport.can.can.time",
+        SimpleNamespace(monotonic=lambda: next(clock), sleep=record_sleep),
     )
-    monkeypatch.setattr("linkerbot_transport.can.can.time.sleep", record_sleep)
     try:
         dispatcher.send(can.Message(arbitration_id=1, data=b"x"))
         assert bus.send_event.wait(timeout=1.0)

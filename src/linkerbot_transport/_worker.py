@@ -1,6 +1,7 @@
 """Worker completion independent of an interpreter thread join's bookkeeping."""
 
 import threading
+import time
 
 
 class WorkerThread(threading.Thread):
@@ -20,3 +21,13 @@ class WorkerThread(threading.Thread):
             super().run()
         finally:
             self.exited.set()
+
+    def wait_exited(self, timeout: float) -> bool:
+        """Wait for cleanup and thread termination within the same deadline."""
+        deadline = time.monotonic() + timeout
+        if not self.exited.wait(timeout=timeout):
+            return False
+        # The handoff proves resource cleanup, but run() can still be returning.
+        # Join only after that proof; interrupted CPython joins can lie earlier.
+        self.join(timeout=max(0.0, deadline - time.monotonic()))
+        return not self.is_alive()
