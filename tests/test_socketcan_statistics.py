@@ -61,10 +61,20 @@ class Netlink:
         self.closed = True
 
 
-def test_nonblocking_refresh_timeout_unknown_and_close(monkeypatch):
+@pytest.fixture
+def netlink_socket(monkeypatch):
+    # Windows lacks these Linux constants, even when socket() is mocked.
+    # Model the complete Netlink API so the same behavioral tests run there.
+    monkeypatch.setattr(stats.socket, "AF_NETLINK", 16, raising=False)
+    monkeypatch.setattr(stats.socket, "NETLINK_ROUTE", 0, raising=False)
     sock = Netlink()
-    now = SimpleNamespace(value=0.0)
     monkeypatch.setattr(stats.socket, "socket", lambda *args: sock)
+    return sock
+
+
+def test_nonblocking_refresh_timeout_unknown_and_close(monkeypatch, netlink_socket):
+    sock = netlink_socket
+    now = SimpleNamespace(value=0.0)
     monkeypatch.setattr(stats.socket, "if_nametoindex", lambda _: 7)
     monkeypatch.setattr(stats.time, "monotonic", lambda: now.value)
     sampler = stats.SocketCANStatistics("can0")
@@ -91,9 +101,10 @@ def test_nonblocking_refresh_timeout_unknown_and_close(monkeypatch):
     assert sampler.bus_errors is None and sock.closed
 
 
-def test_statistics_socket_failure_is_optional_and_releases_fd(monkeypatch):
-    sock = Netlink()
-    monkeypatch.setattr(stats.socket, "socket", lambda *args: sock)
+def test_statistics_socket_failure_is_optional_and_releases_fd(
+    monkeypatch, netlink_socket
+):
+    sock = netlink_socket
     monkeypatch.setattr(
         sock, "bind", lambda _: (_ for _ in ()).throw(OSError("denied"))
     )
