@@ -176,6 +176,72 @@ def test_dispatcher_waits_for_actual_callback_exit(monkeypatch, kind):
         dispatcher.stop()
 
 
+@pytest.mark.parametrize("kind", ["classic", "fd"])
+def test_dispatcher_waits_for_thread_exit_after_cleanup_handoff(monkeypatch, kind):
+    dispatcher = create_dispatcher(monkeypatch, kind, Backend())
+    worker = dispatcher._recv_thread
+    handoff, release, joining, stopped = (threading.Event() for _ in range(4))
+    original_set, original_join = worker.exited.set, worker.join
+    errors = []
+
+    def finish_cleanup():
+        original_set()
+        handoff.set()
+        assert release.wait(3)
+
+    def join(timeout):
+        joining.set()
+        original_join(timeout)
+
+    def stop():
+        try:
+            dispatcher.stop()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(worker.exited, "set", finish_cleanup)
+    monkeypatch.setattr(worker, "join", join)
+    closer = threading.Thread(target=stop)
+    closer.start()
+    try:
+        assert handoff.wait(1)
+        assert worker.exited.is_set() and worker.is_alive()
+        assert joining.wait(1), "stop must wait for native thread completion"
+        assert not stopped.is_set()
+    finally:
+        release.set()
+        closer.join(2)
+        worker.join(2)
+        dispatcher.stop()
+    assert not errors
+    assert not closer.is_alive() and not worker.is_alive()
+
+
+@pytest.mark.parametrize("kind", ["classic", "fd"])
+def test_dispatcher_thread_finalization_timeout_remains_retryable(monkeypatch, kind):
+    dispatcher = create_dispatcher(monkeypatch, kind, Backend(), join_timeout_s=0.01)
+    worker = dispatcher._recv_thread
+    release = threading.Event()
+    original_set = worker.exited.set
+
+    def finish_cleanup():
+        original_set()
+        assert release.wait(3)
+
+    monkeypatch.setattr(worker.exited, "set", finish_cleanup)
+    try:
+        with pytest.raises(RuntimeError, match="did not stop"):
+            dispatcher.stop()
+        assert worker.exited.wait(1) and worker.is_alive()
+    finally:
+        release.set()
+        worker.join(2)
+        dispatcher.stop()
+    assert not worker.is_alive()
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_superseded_receipt_survives_interrupted_publication(monkeypatch, replace):
     arbiter = TransmitArbiter(
