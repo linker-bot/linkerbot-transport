@@ -69,7 +69,9 @@ class BlockingPutQueue:
     def get_nowait(self) -> CANFDMessage:
         raise queue.Empty
 
-    def put_nowait(self, message: _MessageEnvelope) -> None:
+    def put_nowait(self, message: _MessageEnvelope | None) -> None:
+        if message is None:
+            return
         self.put_entered.set()
         self.release_put.wait()
         self.items.append(message)

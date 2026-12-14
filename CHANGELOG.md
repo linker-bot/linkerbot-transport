@@ -10,6 +10,9 @@
 
 ### Fixed
 - Wait for CAN and CAN FD worker threads to terminate after their cleanup handoff, preventing shutdown races on Windows with Python 3.13.
+- Wake an idle CAN FD send worker during shutdown instead of waiting for its queue timeout.
+- Normalize Windows COM aliases and resolve serial filesystem aliases consistently.
+- Make serial setup failure tests independent of pyserial module import order.
 
 ### Changed
 - Set the source and distribution version to 1.0.1 and synchronize the development lockfile.

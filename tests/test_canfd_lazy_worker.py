@@ -1,5 +1,6 @@
 """FD synchronous transports avoid an idle TX worker; queued sends start once."""
 
+import queue
 import threading
 
 import pytest
@@ -71,6 +72,31 @@ def test_low_level_eager_default_is_preserved():
     try:
         assert dispatcher._send_thread.is_alive()
     finally:
+        dispatcher.stop()
+
+
+def test_stop_wakes_idle_sender_without_waiting_for_queue_timeout(monkeypatch):
+    waiting = threading.Event()
+
+    class ObservedQueue(queue.Queue):
+        def get(self, *args, **kwargs):
+            waiting.set()
+            return super().get(*args, **kwargs)
+
+    monkeypatch.setattr(dispatcher_module, "SEND_QUEUE_GET_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(dispatcher_module, "THREAD_JOIN_TIMEOUT_S", 0.05)
+    backend = Backend()
+    dispatcher = CANFDMessageDispatcher(interface=backend, start_send_worker=False)
+    dispatcher._send_queue = ObservedQueue()
+    try:
+        dispatcher._ensure_send_worker()
+        assert waiting.wait(1)
+        dispatcher.stop()
+        assert not dispatcher._send_thread.is_alive()
+        assert not dispatcher._recv_thread.is_alive()
+        assert backend.accepted == []
+    finally:
+        dispatcher._send_thread.join(1)
         dispatcher.stop()
 
 
@@ -205,7 +231,8 @@ def test_stop_racing_lazy_start_leaves_no_worker_or_receipt(
 
     def record_enqueue(item):
         real_enqueue(item)
-        enqueued.set()
+        if item is not None:
+            enqueued.set()
 
     monkeypatch.setattr(dispatcher, "_ensure_send_worker", gated_ensure_worker)
     monkeypatch.setattr(dispatcher._send_queue, "put_nowait", record_enqueue)
@@ -252,7 +279,7 @@ def test_stop_racing_lazy_start_leaves_no_worker_or_receipt(
         assert type(send_errors[0]) is RuntimeError
         assert str(send_errors[0]) == "Cannot send on a stopped CANFDMessageDispatcher"
         assert not enqueued.is_set()
-        assert dispatcher._send_queue.empty()
+        assert all(item is None for item in dispatcher._send_queue.queue)
         assert backend.accepted == []
     else:
         assert send_errors == [] and len(receipts) == 1
