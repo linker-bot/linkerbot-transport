@@ -1,9 +1,28 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
 
-- Fix source package metadata at 1.0.0 instead of an unspecified dynamic version.
-- Wait for CAN/CAN FD worker threads to terminate after their cleanup handoff,
-  preventing shutdown races on Windows with Python 3.13.
+## [1.0.1] - 2026-12-14
 
-These source changes do not publish a new PyPI release.
+### Added
+- Add shared RS485 serial and Modbus RTU transports, with lazy pyserial loading, validated requests, exact response routing, framing, CRC checking and transaction timeouts.
+- Add the `rs485` optional dependency; include serial support in `all`.
+
+### Fixed
+- Wait for CAN and CAN FD worker threads to terminate after their cleanup handoff, preventing shutdown races on Windows with Python 3.13.
+- Wake an idle CAN FD send worker during shutdown instead of waiting for its queue timeout.
+- Normalize Windows COM aliases and resolve serial filesystem aliases consistently.
+- Make serial setup failure tests independent of pyserial module import order.
+
+### Changed
+- Set the source and distribution version to 1.0.1 and synchronize the development lockfile.
+- Document PyPI installation and refresh package documentation links.
+
+## 1.0.0 — 2026-12-13
+
+首次独立发布 `linkerbot-transport`，支持 Python 3.10 及以上版本，导入名为 `linkerbot_transport`。
+
+- 提供经典 CAN 与 CAN FD 通信、适配器枚举和按接收标识分发报文的能力。
+- 提供共享连接管理、发送调度和发送回执。发送回执表示后端接受请求，不代表设备已执行。
+- 缓存总线健康状态，区分通信故障、协议错误和内部异常。后端无法提供的错误计数不作为零报告。
+- 可按需安装 `[can]`、`[canfd]` 或 `[all]`。MiniCANFD 厂商库需另行安装。

@@ -32,8 +32,9 @@ class TransportHealth:
     """Immutable health snapshot for one physical transport instance.
 
     Traffic counters are cumulative across connection generations. Byte
-    counters measure the CAN/CAN FD data field selected by DLC; they exclude
-    arbitration, CRC, bit stuffing and inter-frame spacing.
+    counters measure the CAN/CAN FD data field selected by DLC, or complete
+    RTU frames including address and CRC. They exclude physical line encoding
+    and inter-frame spacing.
 
     ``bus_errors`` is the cached SocketCAN driver bus_error counter, scoped to
     the kernel interface lifetime. It may reset independently of generation.

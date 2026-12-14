@@ -1,54 +1,25 @@
 # linkerbot-transport
 
 `linkerbot-transport` 是 Linkerbot 设备 SDK 共用的物理通信层，提供经典 CAN、
-CAN FD、精确接收路由、可观测发送回执、共享连接租约和有界发送调度。
+CAN FD、RS485 / Modbus RTU、精确接收路由、可观测发送回执、共享连接租约和有界发送调度。
 
-[English](README.md)
+[English](https://github.com/linker-bot/linkerbot-transport/blob/main/README.md)
 
 本包不依赖 ROS、灵巧手型号、机械臂型号或运动学库。
-本 README 和[使用指南](docs/README.md)对应当前 `main` 源码。
+本 README 和[使用指南](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md)对应 1.0.1 版本。
 
-## 安装当前源码
+## 从 PyPI 安装
 
-使用 Python 3.10 或更新版本。以下示例假设源码仓库位于 `~/src`，使用名为
-`py-linkerbot` 的虚拟环境；editable 安装会直接使用源码目录的代码。
-
-先获取源码；如果已有本地仓库，可以跳过此步骤：
+使用 Python 3.10 或更新版本，在虚拟环境中执行：
 
 ```bash
-mkdir -p ~/src
-cd ~/src
-git clone https://github.com/linker-bot/linkerbot-transport.git
+python -m pip install --upgrade "linkerbot-transport[all]"
+python -m pip check
 ```
 
-### uv
+可按后端选择 `[can]`、`[canfd]` 或 `[rs485]`；`[all]` 安装所有 Python 适配器依赖。厂商驱动与动态库需另行安装。
 
-```bash
-cd ~/src
-uv venv py-linkerbot --python 3.12
-source py-linkerbot/bin/activate
-uv pip install -e "./linkerbot-transport[all]"
-```
-
-### pip
-
-```bash
-cd ~/src
-python3.12 -m venv py-linkerbot
-source py-linkerbot/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -e "./linkerbot-transport[all]"
-```
-
-Windows PowerShell 使用 `./py-linkerbot/Scripts/Activate.ps1` 激活环境。
-经典 python-can 后端可将 `[all]` 改为 `[can]`，python-can CAN FD 与串口支持可改为
-`[canfd]`，基础包省略 extras。厂商驱动和动态库另行安装，见下方后端指南。
-
-确认导入路径来自源码目录：
-
-```bash
-python -c "import linkerbot_transport; print(linkerbot_transport.__file__)"
-```
+需要从源码开发或调试时，参阅[源码安装教程](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/source-install_zh.md)。
 
 ## 后端选择
 
@@ -58,9 +29,10 @@ python -c "import linkerbot_transport; print(linkerbot_transport.__file__)"
 | 厂商 CAN FD | `CANFDTransport` | MiniCANFD 设备/通道 | Windows、Linux |
 | python-can CAN FD | `PythonCANFDTransport` | `COM5`、`/dev/ttyACM0` | SLCAN FD 与 python-can 后端 |
 | Linux SocketCAN FD | `SocketCANFDTransport` | `can0` | Linux |
+| RS485 / Modbus RTU | `ModbusRTUTransport` | `/dev/ttyUSB0`、`COM5` | Linux、Windows |
 
-后端配置、适配器依赖、帧转换和验证见[后端配置](docs/python-can.md)、
-[MiniCANFD](docs/minicanfd.md)和[适配器枚举](docs/adapter-enumeration.md)。
+后端配置、适配器依赖、帧转换和验证见[后端配置](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/python-can.md)、
+[MiniCANFD](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/minicanfd.md)和[适配器枚举](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/adapter-enumeration.md)。
 
 ## 最小生命周期
 
@@ -89,11 +61,15 @@ Transport 从 `linkerbot_transport.can` 和 `linkerbot_transport.canfd` 导入�
 接收路由是精确、有界的，并绑定到一个连接代次。
 
 路由订阅、健康指标、发送回执、latest-wins/FIFO 仲裁、批量准入和调用方排空方式见
-[传输运行时](docs/runtime_zh.md)，完整文档列表见[文档索引](docs/README.md)。
+[传输运行时](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/runtime_zh.md)，完整文档列表见[文档索引](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md)。
+
+## RS485 / Modbus RTU
+
+安装 `linkerbot-transport[rs485]` 即可使用按需加载的串口支持。 参见 [RS485 传输](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/rs485_zh.md)。
 
 ## 贡献与许可证
 
 欢迎用中文或英文参与贡献，请遵循[Linkerbot 贡献指南](https://github.com/linker-bot/.github/blob/main/CONTRIBUTING.md)。
 安全问题请按[组织安全策略](https://github.com/linker-bot/.github/blob/main/SECURITY.md)私下报告。
 
-本项目采用 [MIT 许可证](LICENSE)。
+本项目采用 [MIT 许可证](https://github.com/linker-bot/linkerbot-transport/blob/main/LICENSE)。

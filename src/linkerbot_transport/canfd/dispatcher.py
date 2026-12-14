@@ -132,7 +132,7 @@ class CANFDMessageDispatcher:
         self._subscribers_lock = threading.Lock()
         self._running = True
         self._logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
-        self._send_queue: queue.Queue[_QueuedSend] = queue.Queue(
+        self._send_queue: queue.Queue[_QueuedSend | None] = queue.Queue(
             maxsize=self.SEND_QUEUE_SIZE
         )
         self._receipts = _ReceiptTracker()
@@ -304,6 +304,8 @@ class CANFDMessageDispatcher:
                 first = self._send_queue.get(timeout=SEND_QUEUE_GET_TIMEOUT_S)
             except queue.Empty:
                 continue
+            if first is None:
+                return
             # Opportunistic batching: drain whatever frames are already queued
             # up to SEND_BATCH_MAX, but never block — if there's only one
             # frame ready, send it immediately rather than introducing latency
@@ -312,9 +314,12 @@ class CANFDMessageDispatcher:
             if send_batch is not None and self.SEND_BATCH_MAX > 1:
                 while len(batch) < self.SEND_BATCH_MAX:
                     try:
-                        batch.append(self._send_queue.get_nowait())
+                        following = self._send_queue.get_nowait()
                     except queue.Empty:
                         break
+                    if following is None:
+                        break
+                    batch.append(following)
             try:
                 if send_batch is not None and len(batch) > 1:
                     self._transmit(
@@ -542,6 +547,16 @@ class CANFDMessageDispatcher:
         with self._error_lock:
             self._error_reported = True
             self._running = False
+        if (
+            self._send_thread.ident is not None
+            and not self._send_thread.exited.is_set()
+        ):
+            try:
+                # Wake an idle sender instead of waiting for its queue timeout.
+                self._send_queue.put_nowait(None)
+            except queue.Full:
+                # A full queue already makes get() runnable.
+                pass
         self._receipts.fail_all(
             ClosedError("CANFD dispatcher stopped before queued send completed")
         )

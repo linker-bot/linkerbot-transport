@@ -108,7 +108,6 @@ def runtime_factory():
         runtime.arbiter.close()
         runtime.transport.close()
         for dispatcher in runtime.dispatchers:
-            dispatcher._recv_thread.join(timeout=2)
             assert not dispatcher._recv_thread.is_alive()
             assert not dispatcher._send_thread.is_alive()
 

@@ -98,11 +98,12 @@ wheels = [
 
 [[package]]
 name = "linkerbot-transport"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "." }
 
 [package.optional-dependencies]
 all = [
+    { name = "pyserial" },
     { name = "python-can", extra = ["serial"] },
 ]
 can = [
@@ -110,6 +111,9 @@ can = [
 ]
 canfd = [
     { name = "python-can", extra = ["serial"] },
+]
+rs485 = [
+    { name = "pyserial" },
 ]
 
 [package.dev-dependencies]
@@ -124,11 +128,13 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "pyserial", marker = "extra == 'all'", specifier = ">=3.5,<4.0" },
+    { name = "pyserial", marker = "extra == 'rs485'", specifier = ">=3.5,<4.0" },
     { name = "python-can", marker = "extra == 'can'", specifier = ">=4.6.1,<5.0" },
     { name = "python-can", extras = ["serial"], marker = "extra == 'all'", specifier = ">=4.6.1,<5.0" },
     { name = "python-can", extras = ["serial"], marker = "extra == 'canfd'", specifier = ">=4.6.1,<5.0" },
 ]
-provides-extras = ["can", "canfd", "all"]
+provides-extras = ["can", "canfd", "rs485", "all"]
 
 [package.metadata.requires-dev]
 dev = [
