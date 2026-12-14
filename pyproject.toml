@@ -1,6 +1,6 @@
 [project]
 name = "linkerbot-transport"
-version = "1.0.0"
+version = "1.0.1"
 description = "Transport and concurrency primitives for Linkerbot device SDKs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,8 @@ Repository = "https://github.com/linker-bot/linkerbot-transport"
 [project.optional-dependencies]
 can = ["python-can>=4.6.1,<5.0"]
 canfd = ["python-can[serial]>=4.6.1,<5.0"]
-all = ["python-can[serial]>=4.6.1,<5.0"]
+rs485 = ["pyserial>=3.5,<4.0"]
+all = ["python-can[serial]>=4.6.1,<5.0", "pyserial>=3.5,<4.0"]
 
 [build-system]
 requires = ["setuptools>=77", "wheel"]
