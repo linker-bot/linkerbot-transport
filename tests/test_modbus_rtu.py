@@ -389,6 +389,7 @@ def test_real_pyserial_backend_exchanges_rtu_frames_over_a_pseudo_terminal() -> 
 
 def test_native_direction_setup_failure_closes_serial_port(monkeypatch) -> None:
     serial = pytest.importorskip("serial")
+    pytest.importorskip("serial.rs485")
 
     class UnsupportedDirection(SerialStub):
         @property
@@ -539,6 +540,7 @@ def test_serial_setup_failure_keeps_port_owned_when_rollback_also_fails(
     monkeypatch,
 ) -> None:
     serial = pytest.importorskip("serial")
+    pytest.importorskip("serial.rs485")
 
     class RetryClosePort(SerialStub):
         close_calls = 0

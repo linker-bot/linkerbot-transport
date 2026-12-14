@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol, cast
@@ -74,7 +75,11 @@ class SerialConfig:
 
     @property
     def port_identity(self) -> str:
-        return os.path.realpath(self.port) if os.name != "nt" else self.port.upper()
+        if os.name == "nt":
+            port = self.port.upper().removeprefix("\\\\.\\")
+            if re.fullmatch(r"COM[0-9]+", port):
+                return f"COM{int(port[3:])}"
+        return os.path.normcase(os.path.realpath(self.port))
 
 
 class SerialPort(Protocol):
