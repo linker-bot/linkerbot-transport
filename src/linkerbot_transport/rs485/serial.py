@@ -78,7 +78,7 @@ class SerialConfig:
         if os.name == "nt":
             port = self.port.upper().removeprefix("\\\\.\\")
             if re.fullmatch(r"COM[0-9]+", port):
-                return f"COM{int(port[3:])}"
+                return port
         return os.path.normcase(os.path.realpath(self.port))
 
 
