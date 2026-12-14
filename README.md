@@ -1,57 +1,26 @@
 # linkerbot-transport
 
 `linkerbot-transport` is the physical communication layer shared by Linkerbot
-device SDKs. It provides classic CAN, CAN FD, exact receive routing, observable
+device SDKs. It provides classic CAN, CAN FD, RS485 / Modbus RTU, exact receive routing, observable
 send results, shared connection leases, and bounded transmit scheduling.
 
-[简体中文](README_zh.md)
+[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/main/README_zh.md)
 
 The package is independent of ROS, hand models, arm models, and kinematics.
-This README and the [guides](docs/README.md) describe the current `main` source.
+This README and the [guides](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md) describe version 1.0.1.
 
-## Install the current source
+## Install from PyPI
 
-Use Python 3.10 or newer. The examples assume the checkout is under `~/src`
-and use an environment named `py-linkerbot`. Editable installation uses the
-checkout's code.
-
-First clone the repository; skip this step if you already have a local checkout:
+Use Python 3.10 or newer in a virtual environment:
 
 ```bash
-mkdir -p ~/src
-cd ~/src
-git clone https://github.com/linker-bot/linkerbot-transport.git
+python -m pip install --upgrade "linkerbot-transport[all]"
+python -m pip check
 ```
 
-### uv
+Select `[can]`, `[canfd]` or `[rs485]` for a specific backend; `[all]` includes all Python adapter dependencies. Vendor drivers and libraries are installed separately.
 
-```bash
-cd ~/src
-uv venv py-linkerbot --python 3.12
-source py-linkerbot/bin/activate
-uv pip install -e "./linkerbot-transport[all]"
-```
-
-### pip
-
-```bash
-cd ~/src
-python3.12 -m venv py-linkerbot
-source py-linkerbot/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -e "./linkerbot-transport[all]"
-```
-
-On Windows PowerShell, activate with `./py-linkerbot/Scripts/Activate.ps1`.
-Replace `[all]` with `[can]` for classic python-can backends or `[canfd]` for
-python-can CAN FD and serial support; omit extras for the base package.
-Vendor drivers and libraries are installed separately; see the backend guides below.
-
-Verify that imports resolve to the checkout:
-
-```bash
-python -c "import linkerbot_transport; print(linkerbot_transport.__file__)"
-```
+For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/source-install.md).
 
 ## Select a backend
 
@@ -61,10 +30,11 @@ python -c "import linkerbot_transport; print(linkerbot_transport.__file__)"
 | Vendor CAN FD | `CANFDTransport` | MiniCANFD device/channel | Windows and Linux |
 | python-can CAN FD | `PythonCANFDTransport` | `COM5`, `/dev/ttyACM0` | SLCAN FD and python-can backends |
 | Linux SocketCAN FD | `SocketCANFDTransport` | `can0` | Linux |
+| RS485 / Modbus RTU | `ModbusRTUTransport` | `/dev/ttyUSB0`, `COM5` | Linux and Windows |
 
 Backend configuration, adapter prerequisites, frame conversion and validation
-are documented in [Backend configuration](docs/python-can.md),
-[MiniCANFD](docs/minicanfd.md), and [Adapter enumeration](docs/adapter-enumeration.md).
+are documented in [Backend configuration](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/python-can.md),
+[MiniCANFD](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/minicanfd.md), and [Adapter enumeration](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/adapter-enumeration.md).
 
 ## Minimal lifecycle
 
@@ -96,9 +66,13 @@ Import transports from `linkerbot_transport.can` and
 confirm device execution. Receive routes are exact, bounded, and tied to one
 connection generation.
 
-Read [Transport runtime](docs/runtime.md) for route subscriptions, health
+Read [Transport runtime](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/runtime.md) for route subscriptions, health
 metrics, receipts, latest-wins/FIFO arbitration, batch admission, and caller
-draining. The [documentation index](docs/README.md) lists all guides.
+draining. The [documentation index](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md) lists all guides.
+
+## RS485 / Modbus RTU
+
+Install `linkerbot-transport[rs485]` for lazy serial support. See [RS485 transport](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/rs485.md).
 
 ## Contributing and license
 
@@ -107,4 +81,4 @@ English and Chinese contributions are welcome. Follow the
 Report vulnerabilities privately using the
 [organization security policy](https://github.com/linker-bot/.github/blob/main/SECURITY.md).
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](https://github.com/linker-bot/linkerbot-transport/blob/main/LICENSE).
