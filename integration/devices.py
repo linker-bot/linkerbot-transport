@@ -15,6 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 import can
 from linkerbot_arm import A7
 from linkerbot_arm.arm.a7.motor import SensorType
+
+try:
+    from linkerbot_arm import PollingPlan as ArmPollingPlan
+except ImportError:
+    ArmPollingPlan = None
 from linkerbot_hand import CommandStage, DeviceConfig, HandDevice, PollingPlan
 
 from linkerbot_transport.can import CANTransport
@@ -78,6 +83,20 @@ class HandWire:
         )
 
 
+def arm_snapshot(device):
+    """Read either Arm API while compatibility CI spans both source revisions."""
+    if ArmPollingPlan is not None:
+        return device.get_snapshot()
+    return device.get_feedback()
+
+
+def arm_velocity(device):
+    state = arm_snapshot(device)
+    if ArmPollingPlan is not None:
+        return state.measured_speeds
+    return tuple(joint.velocity for joint in state.joints)
+
+
 class ArmWire:
     """Seven A7 motor registers with device-side velocity write/read feedback."""
 
@@ -94,6 +113,14 @@ class ArmWire:
                 0x19: 1.0,
                 0x17: 1.0,
                 0x18: 1.0,
+                # Pack at milliradian / milli-Nm resolution for deterministic
+                # combined replies. Ranges are supplied by the simulated drive.
+                0xA8: 32.767,
+                0xA9: -32.768,
+                0xAA: 2.047,
+                0xAB: -2.048,
+                0xAC: 2.047,
+                0xAD: -2.048,
             }
             for index, mid in enumerate(self.motor_ids)
         }
@@ -109,6 +136,8 @@ class ArmWire:
             opcode = data[0]
             if opcode == 0x01:
                 payload = b"\x01\x01"
+            elif opcode == 0x55:
+                payload = bytes((opcode, 5))  # PP
             elif opcode == 0x2B:
                 payload = bytes((opcode, self.enabled[mid]))
             elif opcode in self.registers[mid]:
@@ -117,6 +146,26 @@ class ArmWire:
                 )
             else:
                 return ()
+            return (
+                can.Message(arbitration_id=mid, is_extended_id=False, data=payload),
+            )
+        if data == b"\x08" + bytes(4):
+            regs = self.registers[mid]
+            pos = round(regs[0x06] * 1000) + 32768
+            vel = round(regs[0x05] * 1000) + 2048
+            trq = round(regs[0x03] * 1000) + 2048
+            payload = bytes(
+                (
+                    0x08,
+                    pos >> 8,
+                    pos & 255,
+                    vel >> 4,
+                    ((vel & 15) << 4) | (trq >> 8),
+                    trq & 255,
+                    0,
+                    0,
+                )
+            )
             return (
                 can.Message(arbitration_id=mid, is_extended_id=False, data=payload),
             )
@@ -273,13 +322,16 @@ class FourDevices:
             return device
         device = A7(self.sides[name], self.channels[name], self.backend)
         try:
-            device.start_polling(
-                {
-                    SensorType.POSITION: 0.03,
-                    SensorType.VELOCITY: 0.03,
-                    SensorType.TORQUE: 0.03,
-                }
-            )
+            if ArmPollingPlan is not None:
+                device.start_polling(ArmPollingPlan(joint_state_hz=1 / 0.03))
+            else:
+                device.start_polling(
+                    {
+                        SensorType.POSITION: 0.03,
+                        SensorType.VELOCITY: 0.03,
+                        SensorType.TORQUE: 0.03,
+                    }
+                )
         except BaseException:
             device.close()
             raise
@@ -315,14 +367,23 @@ class FourDevices:
             else:
                 target = [(index + 1) / 10 + round_number / 100] * 7
                 device.set_velocities(target)
+
+                def has_target_velocity():
+                    values = arm_velocity(device)
+                    return (
+                        values is not None
+                        and len(values) == 7
+                        and all(
+                            abs(measured - value) < 1e-5
+                            for measured, value in zip(values, target)
+                        )
+                    )
+
                 wait_until(
-                    lambda: all(
-                        abs(joint.velocity - value) < 1e-5
-                        for joint, value in zip(device.get_feedback().joints, target)
-                    ),
+                    has_target_velocity,
                     description=f"{name} measured velocity feedback",
                 )
-                assert device.get_feedback().connected
+                assert arm_snapshot(device).connected
                 observed = dict(self.peers[name].command_log())
                 assert set(observed) == set(self.peers[name].wire.motor_ids)
                 assert all(abs(value - target[0]) < 1e-5 for value in observed.values())
@@ -346,10 +407,9 @@ class FourDevices:
                 assert self.peers[name].command_log()[-1] == expected
             else:
                 expected = (index + 1) / 10 + round_number / 100
-                assert all(
-                    abs(joint.velocity - expected) < 1e-5
-                    for joint in device.get_feedback().joints
-                )
+                measured = arm_velocity(device)
+                assert measured is not None and len(measured) == 7
+                assert all(abs(value - expected) < 1e-5 for value in measured)
 
     def close(self):
         if self._closed:
