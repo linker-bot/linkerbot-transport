@@ -281,6 +281,7 @@ class TransmitArbiter(Generic[MessageT]):
         error: BaseException,
         *,
         timeout_s: float | None = None,
+        receipts: Iterable[SendReceipt] | None = None,
     ) -> int:
         """Cancel pending work for one endpoint and drain its claimed send.
 
@@ -295,6 +296,9 @@ class TransmitArbiter(Generic[MessageT]):
             error: Stable failure stored in each cancelled send receipt.
             timeout_s: Maximum time to wait for a claimed send. Defaults to the
                 arbiter's configured worker join timeout.
+            receipts: Optionally cancel only these receipts on this endpoint.
+                Other FIFO jobs retain their order. Only a selected in-flight
+                job is drained; already claimed frames cannot be retracted.
 
         Returns:
             The number of unclaimed send receipts cancelled.
@@ -314,9 +318,14 @@ class TransmitArbiter(Generic[MessageT]):
             _validate_positive_float(timeout_s, "timeout_s")
             timeout_s = float(timeout_s)
         failure = normalize_error(error)
+        selected = None if receipts is None else frozenset(receipts)
+        if selected is not None and any(
+            not isinstance(r, SendReceipt) for r in selected
+        ):
+            raise ValidationError("receipts must contain SendReceipt objects")
 
         with self._condition:
-            pending = self._take_endpoint_pending_locked(endpoint_id, failure)
+            pending = self._take_endpoint_pending_locked(endpoint_id, failure, selected)
             self._add_failed_locked(len(pending))
             self._condition.notify_all()
 
@@ -327,6 +336,7 @@ class TransmitArbiter(Generic[MessageT]):
             while (
                 self._in_flight is not None
                 and self._in_flight.options.endpoint_id == endpoint_id
+                and (selected is None or self._in_flight.receipt in selected)
                 and not self._in_flight.receipt.done()
             ):
                 remaining = deadline - self._monotonic()
@@ -1000,13 +1010,24 @@ class TransmitArbiter(Generic[MessageT]):
         return tuple(pending)
 
     def _take_endpoint_pending_locked(
-        self, endpoint_id: Hashable, error: BaseException
+        self,
+        endpoint_id: Hashable,
+        error: BaseException,
+        selected: frozenset[SendReceipt] | None = None,
     ) -> tuple[_PendingSend[MessageT], ...]:
-        latest_keys = tuple(key for key in self._latest if key[0] == endpoint_id)
+        latest_keys = tuple(
+            key
+            for key, job in self._latest.items()
+            if key[0] == endpoint_id and (selected is None or job.receipt in selected)
+        )
         pending = [self._latest[key] for key in latest_keys]
         fifo = self._fifo.get(endpoint_id)
-        if fifo is not None:
-            pending.extend(fifo)
+        cancelled_fifo = (
+            tuple(job for job in fifo if selected is None or job.receipt in selected)
+            if fifo is not None
+            else ()
+        )
+        pending.extend(cancelled_fifo)
         for job in pending:
             self._cleanup_receipts.register_failed(job.receipt, error)
         counts = self._latest_endpoint_counts
@@ -1024,8 +1045,17 @@ class TransmitArbiter(Generic[MessageT]):
                     del counts[endpoint]
         self._latest_endpoint_counts = counts
         if fifo is not None:
-            self._fifo.pop(endpoint_id)
-            self._fifo_size -= sum(job.frame_count for job in fifo)
+            if selected is None:
+                self._fifo.pop(endpoint_id)
+            else:
+                remaining_fifo = deque(
+                    job for job in fifo if job.receipt not in selected
+                )
+                if remaining_fifo:
+                    self._fifo[endpoint_id] = remaining_fifo
+                else:
+                    self._fifo.pop(endpoint_id)
+            self._fifo_size -= sum(job.frame_count for job in cancelled_fifo)
         self._forget_idle_endpoint_locked(endpoint_id)
         return tuple(pending)
 
