@@ -1,0 +1,184 @@
+name: Release Python package
+
+on:
+  push:
+    tags: ['[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: python-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DIST_NAME: linkerbot-transport
+  SMOKE_EXTRAS: '[all]'
+
+jobs:
+  build:
+    name: Build and verify distributions
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify the tagged commit passed default branch CI
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$(git rev-parse "$EVENT_SHA^{commit}")"
+          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"
+          conclusion="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch="$DEFAULT_BRANCH" -f head_sha="$commit" -f event=push -F per_page=1 \
+            --jq '.workflow_runs[0].conclusion // "missing"')"
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::Default branch CI for $commit is $conclusion. Wait for CI to pass before releasing."
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check version and release notes
+        id: prepare
+        run: |
+          python -m pip install build twine packaging
+          python .github/scripts/release.py prepare
+      - name: Build and check wheel and sdist
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+          python .github/scripts/release.py validate "$VERSION"
+      - name: Install and check the wheel from outside the checkout
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          repo="$PWD"
+          wheel="$(realpath dist/*.whl)"
+          requirement="$DIST_NAME$SMOKE_EXTRAS @ file://$wheel"
+          python -m venv "$RUNNER_TEMP/release-smoke"
+          py="$RUNNER_TEMP/release-smoke/bin/python"
+          cd "$RUNNER_TEMP"
+          "$py" -I -m pip --isolated install --index-url https://pypi.org/simple "$requirement"
+          "$py" -I -m pip check
+          "$py" -I -c 'import importlib.metadata as m, os; assert m.version(os.environ["DIST_NAME"]) == os.environ["VERSION"]'
+          "$py" -I "$repo/tools/check_installed.py"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release/notes.md
+          if-no-files-found: error
+
+  draft:
+    name: Stage the GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      release-id: ${{ steps.stage.outputs.release_id }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Create the draft and verify its attachments
+        id: stage
+        run: |
+          set -euo pipefail
+          python -m pip install packaging
+          python .github/scripts/release.py preflight "$VERSION"
+          gh release create "$VERSION" dist/* --draft --verify-tag \
+            --repo "$GITHUB_REPOSITORY" --title "$DIST_NAME $VERSION" --notes-file notes.md
+          release_id="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json apiUrl --jq '.apiUrl | split("/") | last')"
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/release.json"
+          python .github/scripts/release.py check-release "$RUNNER_TEMP/release.json" "$VERSION"
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Upload to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  finalize:
+    name: Verify PyPI and publish the GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, draft, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      RELEASE_ID: ${{ needs.draft.outputs.release-id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Confirm both platforms have the same files
+        run: |
+          set -euo pipefail
+          python -m pip install packaging
+          python .github/scripts/release.py verify-pypi "$VERSION"
+          release="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          gh api "$release" > "$RUNNER_TEMP/release.json"
+          python .github/scripts/release.py check-release "$RUNNER_TEMP/release.json" "$VERSION"
+          gh api --method PATCH "$release" -F draft=false --jq '.html_url'
