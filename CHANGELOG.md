@@ -13,6 +13,7 @@
 - Wake an idle CAN FD send worker during shutdown instead of waiting for its queue timeout.
 - Normalize Windows COM aliases and resolve serial filesystem aliases consistently.
 - Make serial setup failure tests independent of pyserial module import order.
+- Allow cancelling queued sends by receipt while preserving unrelated work on the same endpoint.
 
 ### Changed
 - Set the source and distribution version to 1.0.1 and synchronize the development lockfile.
