@@ -8,7 +8,7 @@ import pytest
 from linkerbot_arm import CANError as ArmCANError
 from linkerbot_hand import TimeoutError as HandTimeoutError
 
-from integration.devices import wait_until
+from integration.devices import arm_snapshot, wait_until
 
 
 def test_two_hands_two_arms_exchange_concurrently(four_devices):
@@ -62,12 +62,12 @@ def test_one_unresponsive_channel_can_close_and_rebuild_without_stopping_peers(
         # An unresponsive device is not a reported bus fault. Cached feedback
         # must age instead of becoming fresh merely because it was read.
         wait_until(
-            lambda: not device.get_feedback().is_fresh(0.1),
+            lambda: not arm_snapshot(device).is_fresh(0.1),
             description="stale arm feedback",
         )
-        old_samples = device.get_feedback()
+        old_samples = arm_snapshot(device)
         rig.command_and_observe(survivors, round_number=1)
-        assert device.get_feedback() == old_samples
+        assert arm_snapshot(device) == old_samples
 
     rebuild_while_peers_progress(rig, affected)
     rig.command_and_observe(round_number=3)
@@ -110,7 +110,7 @@ def rebuild_while_peers_progress(rig, affected):
             if affected.endswith("hand"):
                 assert not old_device.get_health().connected
             else:
-                assert not old_device.get_feedback().connected
+                assert not arm_snapshot(old_device).connected
             before = len(completed_rounds)
             wait_until(
                 lambda: (

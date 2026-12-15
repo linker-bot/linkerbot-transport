@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-15
+
+### Fixed
+
+- Allow consumers to cancel queued sends by receipt so an Arm software stop can discard pending targets without discarding other devices' traffic.
+- Validate concurrent arm and hand consumers against the explicit polling and snapshot APIs.
+
 ## [1.0.1] - 2026-12-14
 
 ### Added
