@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- Reject queued sends from an earlier connection when `TransmitArbiter` uses a managed transport's bound `send` method. The check also covers single-frame batches and each frame of a FIFO batch sent without explicit batch dispatch.
+
 ## [1.0.1] - 2026-12-14
 
 ### Added
