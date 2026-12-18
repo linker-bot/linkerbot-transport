@@ -10,8 +10,10 @@ from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, islice
+from types import MethodType
 from typing import Generic, Protocol, TypeVar
 
+from ._managed import ManagedMessageTransport
 from ._worker import WorkerThread
 from .contracts import _MAX_SEND_BATCH_FRAMES
 from .errors import (
@@ -144,6 +146,10 @@ class TransmitArbiter(Generic[MessageT]):
     :meth:`drain` to cooperatively empty the shared queue. Concurrent actors can
     still enqueue and replace unclaimed latest work while a drain is active.
 
+    Passing a built-in managed transport's bound ``send`` method guards each
+    frame against the generation used to open this arbiter. Custom dispatch
+    callbacks still take one argument and own their generation checks.
+
     ``dispatch_batch`` explicitly enables blocks of at most 32 frames for FIFO
     batches. Use a managed transport's ``send_batch`` and open the arbiter with
     that transport's generation. A custom callback accepts ``messages``,
@@ -189,6 +195,14 @@ class TransmitArbiter(Generic[MessageT]):
             raise ValidationError("mode must be a TransmitMode")
 
         self._dispatch = dispatch
+        # Only the built-in bound method accepts our generation keyword.
+        # Retrying arbitrary callbacks on TypeError could write a frame twice.
+        self._managed_send = (
+            dispatch
+            if isinstance(dispatch, MethodType)
+            and dispatch.__func__ is ManagedMessageTransport.send
+            else None
+        )
         self._dispatch_batch = dispatch_batch
         self._latest_capacity = latest_capacity
         self._fifo_capacity = fifo_capacity
@@ -806,7 +820,13 @@ class TransmitArbiter(Generic[MessageT]):
                                     "transmit closed during batch dispatch"
                                 )
                     if batch_dispatch is None:
-                        downstream = self._dispatch(messages[index])
+                        if self._managed_send is None:
+                            downstream = self._dispatch(messages[index])
+                        else:
+                            downstream = self._managed_send(
+                                messages[index],
+                                expected_generation=job.receipt.generation,
+                            )
                     else:
                         assert isinstance(job.receipt, BatchSendReceipt)
                         batch_receipt = job.receipt

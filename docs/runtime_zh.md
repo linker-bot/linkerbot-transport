@@ -214,6 +214,16 @@ finally:
     arbiter.close()
 ```
 
+直接传入内置通信层的绑定方法 `transport.send`。每次选择发送器时，通信层都会核对
+仲裁器打开时的连接代次，包括单帧批次和逐帧发送的 FIFO 批次。连接换代后，旧任务
+会在写入新连接前以 `DeviceNotReadyError` 失败。已部分发送的批次保留确认帧数。
+
+恢复前先停止提交，调用 `arbiter.abort(error)` 或 `arbiter.close()` 并等待关闭完成。
+`transport.recover()` 后，使用 `generation=transport.get_health().generation`
+重新打开仲裁器，再提交新目标。自定义单帧回调（包括包装 `send` 的回调）仍只接收
+消息，需自行保证连接代次一致。例如使用打开时保存的代次调用
+`transport.send(frame, expected_generation=generation)`。
+
 需要整组准入时先编码全部帧，再调用 `submit_fifo_batch()`。容量按帧计算，准入全有或全无，
 组内不会插入其他任务。`max_pending_age_s` 在最老的排队或在途任务达到年龄上限时拒绝新
 批次；`deadline_at_s` 仅在发送第一帧前检查，不中断已开始的批次。

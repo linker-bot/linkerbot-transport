@@ -278,6 +278,20 @@ finally:
     arbiter.close()
 ```
 
+Pass the built-in transport's bound `transport.send` method directly. The arbiter
+checks its generation when the transport selects the dispatcher for each frame,
+including single-frame batches and per-frame FIFO fallback. After a connection
+change, stale work fails with `DeviceNotReadyError` before reaching the new
+dispatcher. A partially sent batch retains its confirmed prefix.
+
+Before recovery, stop submitting, call `arbiter.abort(error)` or `arbiter.close()`
+and wait for shutdown to complete. After `transport.recover()`, reopen the
+arbiter with `generation=transport.get_health().generation` and submit fresh
+targets. A custom single-frame callback, including a wrapper around `send`,
+still receives only the message. It must guard its own connection, for example
+by passing the generation captured at open to
+`transport.send(frame, expected_generation=generation)`.
+
 Prepare all frames before `submit_fifo_batch()` when they must be admitted as one
 group. Capacity is measured in frames; admission is all-or-none and frames in a
 batch are not interleaved with another job. `max_pending_age_s` rejects a new

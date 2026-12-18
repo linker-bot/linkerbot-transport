@@ -259,18 +259,36 @@ class ManagedMessageTransport(Generic[MessageT]):
                 f"transport lifecycle operation already in progress: {self._operation}"
             )
 
-    def send(self, message: MessageT) -> SendReceipt:
+    def _capture_sender(
+        self, expected_generation: int | None
+    ) -> tuple[DispatcherLike[MessageT], int, object | None]:
+        if expected_generation is not None and (
+            type(expected_generation) is not int or expected_generation < 0
+        ):
+            raise ValidationError("expected_generation must be a non-negative int")
+        # Admission and dispatcher selection must be atomic with respect to
+        # recover(). Never resolve the dispatcher again after releasing the lock.
+        with self._state_lock:
+            dispatcher = self._require_open_locked()
+            generation = self._generation
+            if expected_generation is not None and expected_generation != generation:
+                raise DeviceNotReadyError(
+                    "send belongs to another transport generation"
+                )
+            return dispatcher, generation, self._active_token
+
+    def send(
+        self, message: MessageT, *, expected_generation: int | None = None
+    ) -> SendReceipt:
         """Send through the dispatcher and return an observable result.
 
+        If supplied, ``expected_generation`` must match the open connection.
         Lifecycle admission failures still raise before a send is accepted.
         Once accepted, physical backend failures complete the returned receipt
         with a stable transport exception.
         """
 
-        with self._state_lock:
-            dispatcher = self._require_open_locked()
-            generation = self._generation
-            token = self._active_token
+        dispatcher, generation, token = self._capture_sender(expected_generation)
         data_size = self._measure_data_size(message)
         receipt = SendReceipt(generation=generation, monotonic=self._monotonic)
         receipt._claim()
@@ -318,20 +336,9 @@ class ManagedMessageTransport(Generic[MessageT]):
             raise ValidationError(
                 f"a send batch must contain 1..{_MAX_SEND_BATCH_FRAMES} frames"
             )
-        if expected_generation is not None and (
-            type(expected_generation) is not int or expected_generation < 0
-        ):
-            raise ValidationError("expected_generation must be a non-negative int")
         if on_progress is not None and not callable(on_progress):
             raise ValidationError("on_progress must be callable")
-        with self._state_lock:
-            dispatcher = self._require_open_locked()
-            generation = self._generation
-            token = self._active_token
-            if expected_generation is not None and expected_generation != generation:
-                raise DeviceNotReadyError(
-                    "batch belongs to another transport generation"
-                )
+        dispatcher, generation, token = self._capture_sender(expected_generation)
         sizes = tuple(self._measure_data_size(message) for message in batch)
         receipt = BatchSendReceipt(
             frame_count=len(batch), generation=generation, monotonic=self._monotonic
