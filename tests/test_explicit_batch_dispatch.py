@@ -321,6 +321,95 @@ def test_process_interrupt_keeps_confirmed_prefix_and_terminal_cleanup(
     assert runtime.arbiter.get_health().pending_total == 0
 
 
+@pytest.mark.parametrize("explicit_batch", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_queued_managed_sends_never_enter_a_new_generation(explicit_batch, reopen):
+    transport = FakeTransport[int]()
+    transport.open()
+    arbiter = TransmitArbiter(
+        transport.send,
+        dispatch_batch=transport.send_batch if explicit_batch else None,
+        mode=TransmitMode.CALLER,
+    )
+    generation = transport.get_health().generation
+    arbiter.open(generation=generation)
+    try:
+        latest = arbiter.submit_latest(1, endpoint_id="hand", command_family="angles")
+        single = arbiter.submit_fifo(2, endpoint_id="arm")
+        one_frame = arbiter.submit_fifo_batch([3], endpoint_id="arm")
+        multi_frame = arbiter.submit_fifo_batch([4, 5], endpoint_id="arm")
+        if reopen:
+            transport.close()
+            transport.open()
+        else:
+            transport.recover()
+
+        arbiter.drain()
+        assert transport.sent == ()
+        for receipt in (latest, single, one_frame, multi_frame):
+            assert receipt.generation == generation
+            assert receipt.outcome is SendOutcome.FAILED
+            assert isinstance(receipt.exception(0), DeviceNotReadyError)
+        assert one_frame.sent_frames == multi_frame.sent_frames == 0
+        assert arbiter.get_health().failed == 4
+        health = transport.get_health()
+        assert health.generation == generation + 1
+        assert health.tx_frames == health.consecutive_errors == 0
+
+        arbiter.close()
+        arbiter.open(generation=health.generation)
+        fresh = arbiter.submit_fifo(6, endpoint_id="arm")
+        arbiter.drain()
+        assert fresh.result(0).generation == health.generation
+        assert transport.sent == (6,)
+    finally:
+        arbiter.close()
+        transport.close()
+
+
+@pytest.mark.parametrize("mode", list(TransmitMode))
+def test_per_frame_fallback_stops_at_generation_boundary(mode, monkeypatch):
+    transport = FakeTransport[int]()
+    transport.open()
+    first = transport.current_dispatcher
+    send_now = first.send_now
+
+    def send_then_recover(message):
+        send_now(message)
+        transport.recover()
+
+    monkeypatch.setattr(first, "send_now", send_then_recover)
+    arbiter = TransmitArbiter(transport.send, mode=mode)
+    arbiter.open(generation=transport.get_health().generation)
+    try:
+        receipt = arbiter.submit_fifo_batch([1, 2, 3], endpoint_id="arm")
+        if mode is TransmitMode.CALLER:
+            arbiter.drain()
+        assert isinstance(receipt.exception(2), DeviceNotReadyError)
+        assert receipt.sent_frames == 1
+        assert first.sent == [1]
+        assert transport.current_dispatcher.sent == []
+    finally:
+        arbiter.close()
+        transport.close()
+
+
+def test_direct_send_generation_guard_precedes_io():
+    transport = FakeTransport[int]()
+    transport.open()
+    try:
+        for invalid in (True, -1, 1.0, "1"):
+            with pytest.raises(ValidationError):
+                transport.send(1, expected_generation=invalid)
+        with pytest.raises(DeviceNotReadyError):
+            transport.send(2, expected_generation=0)
+        transport.send(3, expected_generation=1).result(0)
+        transport.send(4).result(0)
+        assert transport.sent == (3, 4)
+    finally:
+        transport.close()
+
+
 def test_generic_dispatcher_fallback_stays_on_captured_generation():
     transport = FakeTransport[int]()
     transport.open()
