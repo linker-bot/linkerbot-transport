@@ -1,6 +1,6 @@
 # Documentation
 
-These guides describe version 1.0.1. Install it using the
+These guides describe version 1.0.2. Install it using the
 [English README](../README.md) or [中文 README](../README_zh.md).
 
 The detailed guides are grouped by the task being solved:
