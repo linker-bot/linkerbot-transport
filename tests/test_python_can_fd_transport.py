@@ -110,7 +110,7 @@ def test_slcan_constructor_does_not_touch_serial_and_normalizes_baudrate():
     assert one.pool_key == two.pool_key
 
 
-def test_slcan_parser_error_preserves_previous_valid_reply(monkeypatch):
+def test_slcan_malformed_frame_preserves_surrounding_replies(monkeypatch):
     import serial
 
     port = SerialEndpoint()
@@ -119,8 +119,10 @@ def test_slcan_parser_error_preserves_previous_valid_reply(monkeypatch):
     try:
         port.incoming.extend(b"d1231AA\rd1231ZZ\rd1231BB\r")
         assert [frame.data for frame in backend.receive(timeout_ms=0)] == [b"\xaa"]
-        with pytest.raises(ValueError):
-            backend.receive(timeout_ms=0)
+        # python-can 4.6 raises on a malformed line; 4.7 drops it instead.
+        if can.__version__.startswith("4.6."):
+            with pytest.raises(ValueError):
+                backend.receive(timeout_ms=0)
         assert [frame.data for frame in backend.receive(timeout_ms=0)] == [b"\xbb"]
         assert backend.receive(timeout_ms=0) == []
     finally:

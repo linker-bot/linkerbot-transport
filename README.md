@@ -4,10 +4,10 @@
 device SDKs. It provides classic CAN, CAN FD, RS485 / Modbus RTU, exact receive routing, observable
 send results, shared connection leases, and bounded transmit scheduling.
 
-[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/main/README_zh.md)
+[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/README_zh.md)
 
 The package is independent of ROS, hand models, arm models, and kinematics.
-This README and the [guides](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md) describe version 1.0.1.
+This README and the [guides](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/README.md) describe version 1.0.2.
 
 ## Install from PyPI
 
@@ -20,7 +20,7 @@ python -m pip check
 
 Select `[can]`, `[canfd]` or `[rs485]` for a specific backend; `[all]` includes all Python adapter dependencies. Vendor drivers and libraries are installed separately.
 
-For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/source-install.md).
+For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/source-install.md).
 
 ## Select a backend
 
@@ -33,8 +33,8 @@ For SDK development, see [Installing from source](https://github.com/linker-bot/
 | RS485 / Modbus RTU | `ModbusRTUTransport` | `/dev/ttyUSB0`, `COM5` | Linux and Windows |
 
 Backend configuration, adapter prerequisites, frame conversion and validation
-are documented in [Backend configuration](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/python-can.md),
-[MiniCANFD](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/minicanfd.md), and [Adapter enumeration](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/adapter-enumeration.md).
+are documented in [Backend configuration](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/python-can.md),
+[MiniCANFD](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/minicanfd.md), and [Adapter enumeration](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/adapter-enumeration.md).
 
 ## Minimal lifecycle
 
@@ -66,13 +66,13 @@ Import transports from `linkerbot_transport.can` and
 confirm device execution. Receive routes are exact, bounded, and tied to one
 connection generation.
 
-Read [Transport runtime](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/runtime.md) for route subscriptions, health
+Read [Transport runtime](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/runtime.md) for route subscriptions, health
 metrics, receipts, latest-wins/FIFO arbitration, batch admission, and caller
-draining. The [documentation index](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md) lists all guides.
+draining. The [documentation index](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/README.md) lists all guides.
 
 ## RS485 / Modbus RTU
 
-Install `linkerbot-transport[rs485]` for lazy serial support. See [RS485 transport](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/rs485.md).
+Install `linkerbot-transport[rs485]` for lazy serial support. See [RS485 transport](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/rs485.md).
 
 ## Contributing and license
 
@@ -81,4 +81,4 @@ English and Chinese contributions are welcome. Follow the
 Report vulnerabilities privately using the
 [organization security policy](https://github.com/linker-bot/.github/blob/main/SECURITY.md).
 
-Licensed under the [MIT License](https://github.com/linker-bot/linkerbot-transport/blob/main/LICENSE).
+Licensed under the [MIT License](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/LICENSE).
