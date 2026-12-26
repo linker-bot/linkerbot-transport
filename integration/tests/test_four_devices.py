@@ -111,13 +111,23 @@ def rebuild_while_peers_progress(rig, affected):
                 assert not old_device.get_health().connected
             else:
                 assert not old_device.get_snapshot().connected
+
+            # A mandatory A7 startup reply has a one-second deadline. Require
+            # fresh traffic from every survivor while holding the reply, but
+            # allow the full seven-axis feedback round to finish after release.
+            def requests(name):
+                other = rig.peers[name]
+                with other.lock:
+                    return other.requests.total()
+
             before = len(completed_rounds)
+            counts = {name: requests(name) for name in survivors}
+
+            def progressing():
+                return all(requests(name) > n for name, n in counts.items())
+
             wait_until(
-                lambda: (
-                    len(completed_rounds) > before
-                    or rebuilding.done()
-                    or flowing.done()
-                ),
+                lambda: progressing() or rebuilding.done() or flowing.done(),
                 description="three peers progressing during the held rebuild",
             )
             if flowing.done():
@@ -125,6 +135,14 @@ def rebuild_while_peers_progress(rig, affected):
             if rebuilding.done():
                 rebuilding.result()
                 pytest.fail("Rebuild returned before its held response was released")
+            assert progressing()
+            peer.reply_gate.set()
+            wait_until(
+                lambda: len(completed_rounds) > before or flowing.done(),
+                description="complete command and feedback round on all three peers",
+            )
+            if flowing.done():
+                flowing.result()
             assert len(completed_rounds) > before
         finally:
             peer.reply_gate.set()
