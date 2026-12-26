@@ -295,7 +295,9 @@ def test_bus_acquisition_timeout_also_bounds_waiting_for_an_inflight_write() -> 
         "blocked-write",
         serial_factory=lambda _: port,
         late_response_guard_s=0.005,
-        bus_acquire_timeout_s=0.02,
+        # Allow the first sender to clear the startup drain on Windows while
+        # keeping the competing sender within the 200 ms test bound.
+        bus_acquire_timeout_s=0.1,
     )
     transport.open()
 
