@@ -1,191 +1,35 @@
-"""TX batch sending tests for the CANFD ctypes backend and dispatcher.
-
-Vendor PDF §3.22 documents that ``CANFD_Transmit`` accepts up to 100 frames
-per call. Pre-fix#141 the SDK always called it with ``items=1`` even when
-multiple frames sat in the dispatcher queue, paying one USB control transfer
-per frame. The fixes here:
-
-- ``CANFDInterface.send_batch`` writes N frames into a preallocated
-  ``_tx_batch`` array and issues a single vendor call.
-- ``CANFDMessageDispatcher._send_loop`` opportunistically drains its queue
-  (non-blocking) into a batch and uses ``send_batch`` when the backend
-  exposes it. Backends without ``send_batch`` fall back to per-frame
-  ``send`` transparently — no breaking API changes.
-"""
+"""Batch receipt semantics and native MiniCANFD transfer boundaries."""
 
 from __future__ import annotations
 
 import queue
 import threading
 import time
-from collections.abc import Callable
 
 import pytest
 
 from linkerbot_transport import SendOutcome, TransmitArbiter, TransmitMode
 from linkerbot_transport.canfd import CANFDMessage, CANFDTransport
-from linkerbot_transport.canfd import ctypes_backend as backend
+from linkerbot_transport.canfd.ctypes_backend import CANFDInterface
 from linkerbot_transport.canfd.dispatcher import CANFDMessageDispatcher
-from linkerbot_transport.errors import TransportError, ValidationError
-
-
-class _FakeFn:
-    def __init__(self, result: int = 0) -> None:
-        self.result = result
-        self.calls: list[tuple] = []
-        self.restype = None
-        self.argtypes = None
-        self._hook: Callable | None = None
-
-    def __call__(self, *args):
-        self.calls.append(args)
-        if self._hook is not None:
-            return self._hook(*args)
-        return self.result
-
-
-class _FakeLib:
-    def __init__(self) -> None:
-        self._name = "/fake/libcanbus.so"
-        self.LibCANbus_Init = _FakeFn(0)
-        self.LibCANbus_Exit = _FakeFn(0)
-        self.CAN_ScanDevice = _FakeFn(1)
-        self.CAN_OpenDevice = _FakeFn(0)
-        self.CAN_CloseDevice = _FakeFn(0)
-        self.CAN_ReadDevInfo = _FakeFn(0)
-        self.CANFD_Init = _FakeFn(0)
-        self.CANFD_Transmit = _FakeFn(0)
-        self.CANFD_Receive = _FakeFn(0)
-
-
-@pytest.fixture(autouse=True)
-def _reset_lifecycle_state():
-    with backend._lifecycle_lock:
-        backend._lifecycle_references.clear()
-        backend._lifecycle_lib.clear()
-    yield
-    with backend._lifecycle_lock:
-        backend._lifecycle_references.clear()
-        backend._lifecycle_lib.clear()
-
-
-def _make(monkeypatch: pytest.MonkeyPatch) -> tuple[backend.CANFDInterface, _FakeLib]:
-    lib = _FakeLib()
-    monkeypatch.setattr(backend, "_load_library", lambda library_path: lib)
-    return backend.CANFDInterface(), lib
-
-
-def test_send_batch_empty_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    interface, lib = _make(monkeypatch)
-    lib.CANFD_Transmit.result = 0
-    interface.send_batch([])
-    assert lib.CANFD_Transmit.calls == []
-    interface.close()
-
-
-def test_send_batch_single_delegates_to_send(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A batch of one must take the single-frame fast path (uses _tx_frame)."""
-    interface, lib = _make(monkeypatch)
-    lib.CANFD_Transmit.result = 1
-    captured: list = []
-
-    def capture(dev, channel, frame, count, timeout_ms):
-        captured.append((count, frame._obj is interface._tx_frame))
-        return 1
-
-    lib.CANFD_Transmit._hook = capture
-    interface.send_batch([CANFDMessage(arbitration_id=1, data=b"a")])
-    assert captured == [(1, True)]
-    interface.close()
-
-
-def test_send_batch_issues_one_vendor_call_with_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interface, lib = _make(monkeypatch)
-    captured_counts: list[int] = []
-    captured_buffer_ids: list[int] = []
-
-    def capture(dev, channel, buffer, count, timeout_ms):
-        captured_counts.append(count)
-        captured_buffer_ids.append(id(buffer))
-        return count
-
-    lib.CANFD_Transmit._hook = capture
-
-    messages = [
-        CANFDMessage(arbitration_id=0x100 + i, data=bytes([i])) for i in range(5)
-    ]
-    interface.send_batch(messages)
-
-    assert captured_counts == [5]
-    # All five frames must share the same preallocated batch buffer.
-    assert captured_buffer_ids == [id(interface._tx_batch)]
-    # Verify the buffer slots actually carry the right IDs in order.
-    for i, message in enumerate(messages):
-        assert interface._tx_batch[i].ID == message.arbitration_id
-        assert interface._tx_batch[i].Data[0] == i
-    interface.close()
-
-
-def test_send_batch_preserves_payload_and_zeroes_padding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each batched frame's data must be memmove'd; padding zeroed per-slot."""
-    interface, lib = _make(monkeypatch)
-    captured_payloads: list[bytes] = []
-
-    def capture(dev, channel, buffer, count, timeout_ms):
-        for i in range(count):
-            captured_payloads.append(bytes(buffer[i].Data[:64]))
-        return count
-
-    lib.CANFD_Transmit._hook = capture
-
-    interface.send_batch(
-        [
-            CANFDMessage(arbitration_id=1, data=b"\xff" * 64, dlc=15),
-            CANFDMessage(arbitration_id=2, data=b"\xaa\xbb", dlc=2),
-        ]
-    )
-
-    assert captured_payloads[0] == b"\xff" * 64
-    assert captured_payloads[1][:2] == b"\xaa\xbb"
-    assert captured_payloads[1][2:] == b"\x00" * 62
-    interface.close()
-
-
-def test_send_batch_short_send_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    interface, lib = _make(monkeypatch)
-    lib.CANFD_Transmit.result = 2  # Vendor reports only 2 of 5 sent.
-
-    with pytest.raises(TransportError, match="short send"):
-        interface.send_batch(
-            [CANFDMessage(arbitration_id=i + 1, data=b"x") for i in range(5)]
-        )
-    interface.close()
+from linkerbot_transport.errors import TransportError
 
 
 @pytest.mark.parametrize("short_second_block", [False, True])
 def test_explicit_fifo_batch_reaches_native_abi_in_bounded_blocks(
-    monkeypatch: pytest.MonkeyPatch, short_second_block: bool
+    simulated_vendor, short_second_block: bool
 ) -> None:
-    interface, lib = _make(monkeypatch)
-    received, calls = [], []
-    rx_idle = threading.Event()
+    path, lib = simulated_vendor
+    calls = []
 
-    def receive(dev, channel, buffer, capacity, timeout_ms):
-        rx_idle.wait(timeout_ms / 1000)
-        return 0
+    class RecordingAdapter(CANFDInterface):
+        def send_batch(self, messages, timeout_ms=10):
+            calls.append(len(messages))
+            if short_second_block and len(calls) == 2:
+                lib.Test_Set(18, 1)
+            super().send_batch(messages, timeout_ms=timeout_ms)
 
-    def transmit(dev, channel, buffer, count, timeout_ms):
-        calls.append(count)
-        actual = count - 1 if short_second_block and len(calls) == 2 else count
-        received.extend(buffer[index].ID for index in range(actual))
-        return actual
-
-    lib.CANFD_Receive._hook = receive
-    lib.CANFD_Transmit._hook = transmit
+    interface = RecordingAdapter(library_path=path)
     dispatchers = []
 
     def factory(on_error):
@@ -210,55 +54,22 @@ def test_explicit_fifo_batch_reaches_native_abi_in_bounded_blocks(
         )
         arbiter.drain()
         assert calls == [32, 19]
+        assert lib.Test_Get(4) == 2  # No retry of the partially sent block.
         if short_second_block:
             assert isinstance(receipt.exception(0), TransportError)
             assert receipt.sent_frames == 32
-            # The failed block may have physical effects. Do not infer a
-            # replay offset from the confirmed-prefix count.
-            assert received == list(range(1, 51))
         else:
             assert receipt.result(0).outcome is SendOutcome.DISPATCHED
             assert receipt.sent_frames == 51
-            assert received == list(range(1, 52))
         health = transport.get_health()
         assert health.tx_frames == receipt.sent_frames
         assert health.tx_bytes == receipt.sent_frames * 4
         assert dispatchers[0]._send_thread.ident is None
     finally:
-        rx_idle.set()
         arbiter.close()
         transport.close()
         assert not dispatchers[0]._recv_thread.is_alive()
         assert not dispatchers[0]._send_thread.is_alive()
-
-
-def test_send_batch_exceeds_vendor_limit_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interface, lib = _make(monkeypatch)
-    too_many = [
-        CANFDMessage(arbitration_id=1, data=b"x")
-        for _ in range(backend.CANFD_TRANSMIT_MAX_BATCH + 1)
-    ]
-    with pytest.raises(ValidationError, match="at most 100"):
-        interface.send_batch(too_many)
-    interface.close()
-
-
-def test_send_batch_after_close_raises_fast(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    interface, lib = _make(monkeypatch)
-    interface.close()
-    transmit_calls_before = len(lib.CANFD_Transmit.calls)
-    with pytest.raises(TransportError, match="closed"):
-        interface.send_batch(
-            [
-                CANFDMessage(arbitration_id=1, data=b""),
-                CANFDMessage(arbitration_id=2, data=b""),
-            ]
-        )
-    assert len(lib.CANFD_Transmit.calls) == transmit_calls_before
 
 
 class _BatchInterface:

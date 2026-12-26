@@ -122,7 +122,7 @@ def _link_show_payload(
 def fake_can_bus():
     """Stub ``can.Bus`` so SocketCANFDBackend.__init__ does not open a real socket."""
     with mock.patch(
-        "linkerbot_transport.canfd.python_can_backend.can.Bus", autospec=True
+        "linkerbot_transport.canfd.python_can_backend.open_bus", autospec=True
     ) as bus_cls:
         instance = mock.MagicMock()
         bus_cls.return_value = instance

@@ -14,14 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import can
 from linkerbot_arm import A7
-from linkerbot_arm.arm.a7.motor import SensorType
-
-try:
-    from linkerbot_arm import PollingPlan as ArmPollingPlan
-except ImportError:
-    ArmPollingPlan = None
+from linkerbot_arm import PollingPlan as ArmPollingPlan
 from linkerbot_hand import CommandStage, DeviceConfig, HandDevice, PollingPlan
 
+from linkerbot_transport import _native
 from linkerbot_transport.can import CANTransport
 
 
@@ -81,20 +77,6 @@ class HandWire:
             )
             for payload in payloads
         )
-
-
-def arm_snapshot(device):
-    """Read either Arm API while compatibility CI spans both source revisions."""
-    if ArmPollingPlan is not None:
-        return device.get_snapshot()
-    return device.get_feedback()
-
-
-def arm_velocity(device):
-    state = arm_snapshot(device)
-    if ArmPollingPlan is not None:
-        return state.measured_speeds
-    return tuple(joint.velocity for joint in state.joints)
 
 
 class ArmWire:
@@ -315,6 +297,7 @@ class FourDevices:
             )
             try:
                 device.open()
+                assert isinstance(device._runtime._device, _native.HandRuntime)
                 device.start_polling(PollingPlan(angles_hz=20))
             except BaseException:
                 device.close()
@@ -322,16 +305,8 @@ class FourDevices:
             return device
         device = A7(self.sides[name], self.channels[name], self.backend)
         try:
-            if ArmPollingPlan is not None:
-                device.start_polling(ArmPollingPlan(joint_state_hz=1 / 0.03))
-            else:
-                device.start_polling(
-                    {
-                        SensorType.POSITION: 0.03,
-                        SensorType.VELOCITY: 0.03,
-                        SensorType.TORQUE: 0.03,
-                    }
-                )
+            assert isinstance(device._can_dispatcher._device, _native.ArmDevice)
+            device.start_polling(ArmPollingPlan(joint_state_hz=1 / 0.03))
         except BaseException:
             device.close()
             raise
@@ -369,7 +344,7 @@ class FourDevices:
                 device.set_velocities(target)
 
                 def has_target_velocity():
-                    values = arm_velocity(device)
+                    values = device.get_snapshot().measured_speeds
                     return (
                         values is not None
                         and len(values) == 7
@@ -383,7 +358,7 @@ class FourDevices:
                     has_target_velocity,
                     description=f"{name} measured velocity feedback",
                 )
-                assert arm_snapshot(device).connected
+                assert device.get_snapshot().connected
                 observed = dict(self.peers[name].command_log())
                 assert set(observed) == set(self.peers[name].wire.motor_ids)
                 assert all(abs(value - target[0]) < 1e-5 for value in observed.values())
@@ -407,7 +382,7 @@ class FourDevices:
                 assert self.peers[name].command_log()[-1] == expected
             else:
                 expected = (index + 1) / 10 + round_number / 100
-                measured = arm_velocity(device)
+                measured = device.get_snapshot().measured_speeds
                 assert measured is not None and len(measured) == 7
                 assert all(abs(value - expected) < 1e-5 for value in measured)
 

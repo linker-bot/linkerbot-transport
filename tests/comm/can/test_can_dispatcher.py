@@ -66,7 +66,7 @@ def make_dispatcher(
     bus: FakeBus,
     **kwargs: Any,
 ) -> CANMessageDispatcher:
-    monkeypatch.setattr("linkerbot_transport.can.can.can.Bus", lambda **options: bus)
+    monkeypatch.setattr("linkerbot_transport.can.can.open_bus", lambda **options: bus)
     return CANMessageDispatcher(interface_name="vcan0", **kwargs)
 
 
@@ -279,7 +279,7 @@ def test_invalid_error_threshold_is_rejected_before_opening_bus(
         opened = True
         return FakeBus()
 
-    monkeypatch.setattr("linkerbot_transport.can.can.can.Bus", open_bus)
+    monkeypatch.setattr("linkerbot_transport.can.can.open_bus", open_bus)
 
     with pytest.raises(ValidationError, match="positive int"):
         CANMessageDispatcher(
