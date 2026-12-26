@@ -18,14 +18,12 @@ from urllib.request import urlopen
 
 import tomllib
 from packaging.requirements import Requirement
-from packaging.utils import (
-    canonicalize_name,
-    parse_sdist_filename,
-    parse_wheel_filename,
-)
+from packaging.utils import canonicalize_name
 
 DIST = os.environ["DIST_NAME"]
 OUTPUT = Path(os.environ["RUNNER_TEMP"]) / "release"
+CANDIDATE = Path("candidate.json")
+PLATFORMS = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "win_amd64")
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.post(?:0|[1-9][0-9]*))?"
 
 
@@ -61,52 +59,79 @@ def prepare() -> None:
     version = project["version"]
     require(project["name"] == DIST, f"Expected distribution name {DIST}")
     require(bool(re.fullmatch(VERSION, version)), "Expected X.Y.Z or X.Y.Z.postN")
+    notes = release_notes(version)
     if os.environ["GITHUB_EVENT_NAME"] == "push":
         require(
             os.environ["GITHUB_REF"] == f"refs/tags/{version}",
             "Tag does not match project version",
         )
         OUTPUT.mkdir(parents=True, exist_ok=True)
-        (OUTPUT / "notes.md").write_text(release_notes(version))
+        (OUTPUT / "notes.md").write_text(notes)
         preflight(version)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         print(f"version={version}", file=out)
 
 
-def archives() -> tuple[Path, Path]:
-    dist = Path("dist")
-    wheels, sources = list(dist.glob("*.whl")), list(dist.glob("*.tar.gz"))
+def archives(version: str) -> dict[Path, str]:
+    """Require exactly one source and all supported CPython/ABI/platform pairs."""
+    stem = canonicalize_name(DIST).replace("-", "_") + "-" + version
+    tags = [
+        f"cp3{n}-cp3{n}-{platform}" for n in range(10, 15) for platform in PLATFORMS
+    ]
+    expected = {Path("dist", f"{stem}-{tag}.whl"): tag for tag in tags}
+    expected[Path("dist", f"{stem}.tar.gz")] = ""
+    actual = set(Path("dist").iterdir())
     require(
-        len(wheels) == len(sources) == 1 and len(list(dist.iterdir())) == 2,
-        "Expected one wheel and one sdist",
+        actual == expected.keys(),
+        f"Missing: {sorted(expected.keys() - actual)}; unexpected: {sorted(actual - expected.keys())}",
     )
-    return wheels[0], sources[0]
+    return expected
+
+
+def wheel_metadata(path: Path, tag: str) -> bytes:
+    with zipfile.ZipFile(path) as z:
+        (name,) = (n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
+        wheel = email.message_from_bytes(
+            z.read(name.removesuffix("METADATA") + "WHEEL")
+        )
+        require(
+            wheel.get_all("Tag") == [tag] and wheel["Root-Is-Purelib"] == "false",
+            f"Native wheel tag mismatch: {path}",
+        )
+        suffix = ".pyd" if tag.endswith("-win_amd64") else ".so"
+        require(
+            any(
+                n.startswith("linkerbot_transport/_native.") and n.endswith(suffix)
+                for n in z.namelist()
+            ),
+            f"No native module: {path}",
+        )
+        return z.read(name)
+
+
+def source_metadata(path: Path) -> bytes:
+    root = path.name.removesuffix(".tar.gz")
+    with tarfile.open(path) as t:
+        for sdk in ("transport", "arm", "hand"):
+            require(
+                f"{root}/native/{sdk}-cpp/CMakeLists.txt" in t.getnames(),
+                f"Missing {sdk} C++ sources in {path}",
+            )
+        stream = t.extractfile(f"{root}/PKG-INFO")
+        if stream is None:
+            raise SystemExit("Missing PKG-INFO in sdist")
+        return stream.read()
 
 
 def validate(version: str) -> None:
-    wheel, source = archives()
-    with zipfile.ZipFile(wheel) as z:
-        (name,) = (n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
-        wheel_meta = z.read(name)
-    with tarfile.open(source) as t:
-        (info,) = (
-            m for m in t if m.name.count("/") == 1 and m.name.endswith("/PKG-INFO")
-        )
-        stream = t.extractfile(info)
-        if stream is None:
-            raise SystemExit("Missing PKG-INFO in sdist")
-        source_meta = stream.read()
-    expected = canonicalize_name(DIST), version
-    for raw, parsed in [
-        (wheel_meta, parse_wheel_filename(wheel.name)),
-        (source_meta, parse_sdist_filename(source.name)),
-    ]:
+    dependencies = set()
+    for path, tag in archives(version).items():
+        raw = wheel_metadata(path, tag) if tag else source_metadata(path)
         meta = email.message_from_bytes(raw)
         require(
-            (canonicalize_name(meta["Name"]), meta["Version"]) == expected,
-            "Package metadata mismatch",
+            canonicalize_name(meta["Name"]) == DIST and meta["Version"] == version,
+            f"Package metadata mismatch: {path}",
         )
-        require((parsed[0], str(parsed[1])) == expected, "Package filename mismatch")
         require(
             not any(
                 host in raw.lower()
@@ -114,8 +139,28 @@ def validate(version: str) -> None:
             ),
             "Internal host in public package metadata",
         )
-        for value in meta.get_all("Requires-Dist", []):
-            require(not Requirement(value).url, f"Direct URL dependency in {DIST}")
+        requires = frozenset(Requirement(s) for s in meta.get_all("Requires-Dist", []))
+        require(not any(r.url for r in requires), f"Direct URL dependency in {path}")
+        dependencies.add((meta["Requires-Python"], requires))
+    require(len(dependencies) == 1, "Distribution dependencies differ")
+
+
+def candidate(version: str, commit: str) -> dict:
+    validate(version)
+    return {"commit": commit, "version": version, "sha256": digests(version)}
+
+
+def seal(version: str, commit: str) -> None:
+    manifest = json.dumps(candidate(version, commit), indent=2, sort_keys=True)
+    CANDIDATE.write_text(manifest + "\n")
+    print(manifest)
+
+
+def verify(version: str, commit: str) -> None:
+    require(
+        json.loads(CANDIDATE.read_text()) == candidate(version, commit),
+        "Candidate revision or SHA-256 digest mismatch",
+    )
 
 
 def read_pypi(version: str) -> dict[str, str | None] | None:
@@ -137,12 +182,14 @@ def preflight(version: str) -> None:
     require(read_pypi(version) is None, f"{DIST} {version} already exists on PyPI")
 
 
-def digests() -> dict[str, str]:
-    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in archives()}
+def digests(version: str) -> dict[str, str]:
+    return {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in archives(version)
+    }
 
 
 def verify_pypi(version: str) -> None:
-    want = digests()
+    want = digests(version)
     for attempt in range(12):
         found = read_pypi(version)
         if found == want:
@@ -160,7 +207,7 @@ def verify_pypi(version: str) -> None:
 
 def check_release(path: str, version: str) -> None:
     release = json.loads(Path(path).read_text())
-    want = digests()
+    want = digests(version)
     assets = release["assets"]
     found = {
         asset["name"]: asset["digest"]
@@ -183,6 +230,8 @@ if __name__ == "__main__":
     {
         "prepare": prepare,
         "validate": validate,
+        "seal": seal,
+        "verify": verify,
         "preflight": preflight,
         "verify-pypi": verify_pypi,
         "check-release": check_release,

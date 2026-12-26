@@ -5,7 +5,7 @@ description = "Transport and concurrency primitives for Linkerbot device SDKs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Linkerbot" }]
 dependencies = []
 classifiers = [
@@ -41,7 +41,7 @@ build-backend = "setuptools.build_meta"
 build = "cp3{10,11,12,13,14}-{manylinux_x86_64,manylinux_aarch64,win_amd64}"
 archs = ["native"]
 test-extras = ["all"]
-test-command = "python -m pip check && python -I {project}/tools/check_installed.py"
+test-command = 'python -m pip check && python -I "{project}/tools/check_installed.py"'
 
 [tool.cibuildwheel.linux]
 manylinux-x86_64-image = "manylinux_2_28"

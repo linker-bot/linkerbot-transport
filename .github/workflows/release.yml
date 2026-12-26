@@ -12,14 +12,113 @@ concurrency:
 
 env:
   DIST_NAME: linkerbot-transport
-  SMOKE_EXTRAS: '[all]'
 
 jobs:
-  build:
-    name: Build and verify distributions
-    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+  source:
+    name: Prepare the complete source archive
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check version, release notes and validation rules
+        id: prepare
+        run: |
+          python -m pip install build packaging
+          python -m unittest discover -s .github/scripts
+          python .github/scripts/release.py prepare
+      - uses: ./.github/actions/native-sources
+      - run: python -m build --sdist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-source
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: Test installed ${{ matrix.python }}-${{ matrix.target.platform }} wheel
+    needs: source
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        python: [cp310, cp311, cp312, cp313, cp314]
+        target:
+          - {runner: ubuntu-24.04, platform: manylinux_x86_64}
+          - {runner: ubuntu-24.04-arm, platform: manylinux_aarch64}
+          - {runner: windows-latest, platform: win_amd64}
+    steps:
+      # No checkout or external SDK paths: every build must work from the sdist.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-source
+          path: source
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build, repair and run the full SDK smoke test from pyproject.toml
+        shell: bash
+        env:
+          BUILD_ID: ${{ matrix.python }}-${{ matrix.target.platform }}
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: 'auditwheel repair --plat manylinux_2_28_$(uname -m) --only-plat -w {dest_dir} {wheel}'
+        run: |
+          python -m pip install cibuildwheel==4.4.0
+          python -m cibuildwheel --only "$BUILD_ID" --output-dir wheelhouse source/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.python }}-${{ matrix.target.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  candidate:
+    name: Validate and seal the release candidate
+    needs: [source, wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check all distributions and record SHA-256 digests
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          python -m pip install twine packaging
+          python -m twine check --strict dist/*
+          python .github/scripts/release.py seal "$VERSION" "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ github.sha }}
+          path: |
+            dist/
+            candidate.json
+          if-no-files-found: error
+
+  build:
+    name: Verify the tested default branch candidate for this tag
+    if: github.event_name == 'push' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -31,8 +130,8 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Verify the tagged commit passed default branch CI
-        if: github.event_name == 'push'
+      - name: Require both default branch CI and a successful rehearsal on this commit
+        id: rehearsal
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -49,44 +148,42 @@ jobs:
             echo "::error::Default branch CI for $commit is $conclusion. Wait for CI to pass before releasing."
             exit 1
           fi
+          run_id="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+            -f branch="$DEFAULT_BRANCH" -f head_sha="$commit" -f event=workflow_dispatch -f status=success -F per_page=1 \
+            --jq '.workflow_runs[0].id // empty')"
+          if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::No successful release rehearsal for $commit on $DEFAULT_BRANCH."
+            exit 1
+          fi
+          echo "Promoting $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id at $commit"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Check version and release notes
         id: prepare
         run: |
-          python -m pip install build twine packaging
+          python -m pip install packaging
           python .github/scripts/release.py prepare
-      - uses: ./.github/actions/native-sources
-      - name: Build and check wheel and sdist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-${{ steps.rehearsal.outputs.commit }}
+          run-id: ${{ steps.rehearsal.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/candidate
+      - name: Recheck metadata, source revision and all candidate hashes
+        working-directory: ${{ runner.temp }}/candidate
         env:
           VERSION: ${{ steps.prepare.outputs.version }}
-        run: |
-          python -m build
-          python -m twine check --strict dist/*
-          python .github/scripts/release.py validate "$VERSION"
-      - name: Install and check the wheel from outside the checkout
-        env:
-          VERSION: ${{ steps.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          repo="$PWD"
-          wheel="$(realpath dist/*.whl)"
-          requirement="$DIST_NAME$SMOKE_EXTRAS @ file://$wheel"
-          python -m venv "$RUNNER_TEMP/release-smoke"
-          py="$RUNNER_TEMP/release-smoke/bin/python"
-          cd "$RUNNER_TEMP"
-          "$py" -I -m pip --isolated install --index-url https://pypi.org/simple "$requirement"
-          "$py" -I -m pip check
-          "$py" -I -c 'import importlib.metadata as m, os; assert m.version(os.environ["DIST_NAME"]) == os.environ["VERSION"]'
-          "$py" -I "$repo/tools/check_installed.py"
+          COMMIT: ${{ steps.rehearsal.outputs.commit }}
+        run: python -I "$GITHUB_WORKSPACE/.github/scripts/release.py" verify "$VERSION" "$COMMIT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distributions
-          path: dist/
+          path: ${{ runner.temp }}/candidate/dist/
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
         with:
           name: release-notes
           path: ${{ runner.temp }}/release/notes.md
