@@ -15,11 +15,11 @@ on:
         type: string
         default: ""
       hand_ref:
-        description: Hand SDK branch, tag or commit (empty uses dependency_ref/main)
+        description: Hand SDK branch, tag or commit (empty uses dependency_ref or the pinned SDK snapshot)
         type: string
         default: ""
       arm_ref:
-        description: Arm SDK branch, tag or commit (empty uses dependency_ref/main)
+        description: Arm SDK branch, tag or commit (empty uses dependency_ref or the pinned SDK snapshot)
         type: string
         default: ""
       full_matrix:
@@ -97,6 +97,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/native-sources
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -116,6 +117,7 @@ jobs:
         run: |
           python -m pip install ".[all]"
           python -m pip check
+          python -I ./tools/check_installed.py
       - name: Offline tests
         run: >-
           python -m pytest -p pytest_timeout -p pytest_cov.plugin --timeout=60
@@ -137,6 +139,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/native-sources
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
@@ -185,13 +188,13 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-python-sdk
           path: .ci/hand
-          ref: ${{ inputs.hand_ref || env.CI_DEPENDENCY_REF }}
+          ref: ${{ inputs.hand_ref || inputs.dependency_ref || 'b5db9cf2bff17c2aa9e04ccb6e0032ad6293dfdf' }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
-          ref: ${{ inputs.arm_ref || env.CI_DEPENDENCY_REF }}
+          ref: ${{ inputs.arm_ref || inputs.dependency_ref || '8f7536f8971e7c46f250e55cb60d575e996c3f08' }}
       - uses: actions/checkout@v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
@@ -244,6 +247,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-python-sdk
           path: .ci/hand
           ref: ${{ needs.resolve-consumers.outputs.hand_sha }}
+      - uses: ./.github/actions/native-sources
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -266,6 +270,7 @@ jobs:
           python -m pip install -r requirements/ci-test.txt
           python -m pip install '.[all]' .ci/hand
           python -m pip check
+          python -I ./tools/check_installed.py
           python -c 'import linkerbot_hand, linkerbot_transport'
       - name: Hand SDK offline tests
         working-directory: .ci/hand
@@ -301,6 +306,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
           ref: ${{ needs.resolve-consumers.outputs.arm_sha }}
+      - uses: ./.github/actions/native-sources
       - uses: actions/setup-python@v7
         if: runner.os != 'Windows'
         with:
@@ -343,6 +349,7 @@ jobs:
           "${python_command[@]}" -m pip install -r requirements/ci-test.txt
           "${python_command[@]}" -m pip install '.[all]' "$arm_package"
           "${python_command[@]}" -m pip check
+          "${python_command[@]}" -I ./tools/check_installed.py
           "${python_command[@]}" -c 'import linkerbot_arm, linkerbot_transport, pinocchio; print(pinocchio.__version__)'
       - name: Arm SDK offline tests
         working-directory: .ci/arm
@@ -387,6 +394,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
           ref: ${{ needs.resolve-consumers.outputs.arm_sha }}
+      - uses: ./.github/actions/native-sources
       - uses: ./.github/actions/four-devices
         with:
           python-version: ${{ matrix.python }}
@@ -418,6 +426,7 @@ jobs:
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-ros2-sdk
           path: .ci/arm-ros2
           ref: ${{ needs.resolve-consumers.outputs.arm_ros2_sha }}
+      - uses: ./.github/actions/native-sources
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
@@ -436,6 +445,7 @@ jobs:
           python -m pip install -r requirements/ci-test.txt
           python -m pip install '.[all]' '.ci/arm[kinetix]'
           python -m pip check
+          python -I ./tools/check_installed.py
       - name: Verify Arm ROS2 adapter contract
         run: python .ci/arm/tools/check_ros2_adapter.py .ci/arm-ros2
       - uses: actions/upload-artifact@v7

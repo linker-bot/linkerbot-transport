@@ -1,0 +1,53 @@
+name: Prepare native SDK sources
+description: Check out the exact C++ sources required for a complete Transport extension
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: linker-bot/linkerbot-transport-cpp
+        ref: 9f8a314a61d36cca71dfbb7277aab75d61e050ba
+        path: .ci/native/transport
+        persist-credentials: false
+    - uses: actions/checkout@v7
+      with:
+        repository: linker-bot/linkerbot-hand-cpp-sdk
+        ref: 5e75337dc94fbbf1734802f73a7adb36683f68f8
+        path: .ci/native/hand
+        persist-credentials: false
+    - uses: actions/checkout@v7
+      with:
+        repository: linker-bot/linkerbot-arm-cpp-sdk
+        ref: 78eea4ed4faf96c6b745395ee60ae93ef8db29d4
+        path: .ci/native/arm
+        persist-credentials: false
+
+    - name: Enable MSVC for the extension and the offline driver fixtures
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $vs) { throw 'MSVC x64 toolchain not found' }
+        & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+        foreach ($key in 'INCLUDE', 'LIB', 'LIBPATH') {
+          "$key=$([Environment]::GetEnvironmentVariable($key))" >> $env:GITHUB_ENV
+        }
+        Split-Path -Parent (Get-Command cl.exe).Source >> $env:GITHUB_PATH
+        Split-Path -Parent (Get-Command rc.exe).Source >> $env:GITHUB_PATH
+
+    - name: Export absolute paths for isolated Python builds
+      shell: bash
+      run: |
+        root="$GITHUB_WORKSPACE/.ci/native"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          root=$(cygpath -am "$root")
+        fi
+        echo "LINKERBOT_ALLOW_PARTIAL_NATIVE=0" >> "$GITHUB_ENV"
+        for sdk in transport hand arm; do
+          test -f "$root/$sdk/CMakeLists.txt"
+          revision=$(git -C "$root/$sdk" rev-parse HEAD)
+          echo "$sdk-cpp $revision"
+          echo "LINKERBOT_${sdk^^}_CPP=$root/$sdk" >> "$GITHUB_ENV"
+        done
