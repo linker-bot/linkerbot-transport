@@ -4,22 +4,22 @@ description: Check out the exact C++ sources required for a complete Transport e
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-transport-cpp
-        ref: 0cce3fd44d24098cc1b34888da94061d130de659
+        ref: e4f54b2ef21a4bf407f208d24c6b254cf7b6b964
         path: .ci/native/transport
         persist-credentials: false
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-hand-cpp-sdk
         ref: 7f67ece78e4775e6cf56998121588507076e8c69
         path: .ci/native/hand
         persist-credentials: false
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-arm-cpp-sdk
-        ref: 78eea4ed4faf96c6b745395ee60ae93ef8db29d4
+        ref: 88650feaa8c2da61a542442e689866a97e95f3a9
         path: .ci/native/arm
         persist-credentials: false
 
