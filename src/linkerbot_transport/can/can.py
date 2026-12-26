@@ -232,21 +232,7 @@ class CANMessageDispatcher:
                 if self._statistics is not None:
                     self._statistics.poll()
                 msg = self._bus.recv(timeout=0.01)
-                if msg is not None and msg.is_error_frame:
-                    raise TransportError(
-                        "CAN receive error frame: "
-                        f"ID=0x{msg.arbitration_id:x}, "
-                        f"is_extended_id={msg.is_extended_id}, "
-                        f"is_error_frame={msg.is_error_frame}, "
-                        f"timestamp={msg.timestamp}, data={bytes(msg.data).hex()}"
-                    )
-                if msg is not None:
-                    try:
-                        _validate_classic_message(msg)
-                    except ValidationError as error:
-                        raise TransportError(
-                            f"invalid classic CAN receive frame: {error}", cause=error
-                        ) from error
+                _validate_classic_receive(msg)
                 consecutive_errors = 0
                 if msg is None or msg.is_remote_frame:
                     continue
@@ -605,6 +591,24 @@ class CANMessageDispatcher:
 
 def _error_backoff_s(consecutive_errors: int) -> float:
     return min(ERROR_BACKOFF_BASE_S * consecutive_errors, ERROR_BACKOFF_MAX_S)
+
+
+def _validate_classic_receive(msg: can.Message | None) -> None:
+    if msg is not None and msg.is_error_frame:
+        raise TransportError(
+            "CAN receive error frame: "
+            f"ID=0x{msg.arbitration_id:x}, "
+            f"is_extended_id={msg.is_extended_id}, "
+            f"is_error_frame={msg.is_error_frame}, "
+            f"timestamp={msg.timestamp}, data={bytes(msg.data).hex()}"
+        )
+    if msg is not None:
+        try:
+            _validate_classic_message(msg)
+        except ValidationError as error:
+            raise TransportError(
+                f"invalid classic CAN receive frame: {error}", cause=error
+            ) from error
 
 
 def _validate_classic_message(message: can.Message) -> None:

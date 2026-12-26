@@ -1,4 +1,4 @@
-"""CAN FD frame conversion and lifecycle shared by python-can backends."""
+"""Compatibility layer for CAN FD adapters using native C++ frame I/O."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from linkerbot_transport.errors import (
     ValidationError,
 )
 
+from ._native import encode
 from .types import CANFDMessage, dlc_to_length, length_to_dlc
 
 
@@ -71,14 +72,10 @@ def resolve_fd_options(
             750_000,
             1_000_000,
         ):
-            raise ValidationError(
-                "nominal bitrate is not supported by python-can SLCAN"
-            )
+            raise ValidationError("nominal bitrate is not supported by SLCAN")
         if fd:
             if data_bitrate not in (2_000_000, 5_000_000):
-                raise ValidationError(
-                    "python-can SLCAN FD supports 2 or 5 Mbit/s data bitrate"
-                )
+                raise ValidationError("SLCAN FD supports 2 or 5 Mbit/s data bitrate")
             if timing is None:
                 try:
                     timing = can.BitTimingFd.from_sample_point(
@@ -105,7 +102,7 @@ def resolve_fd_options(
 
 
 class PythonCANFDBackend:
-    """Wrap one python-can bus; the dispatcher owns concurrent TX/RX shutdown."""
+    """Expose one native CAN FD bus with the original Python interface."""
 
     def __init__(
         self,
@@ -197,34 +194,16 @@ class PythonCANFDBackend:
         if timeout_ms < 0:
             raise ValidationError("timeout_ms must be non-negative")
         if self._closed:
-            raise TransportError("python-can FD backend is closed")
-        flags = (
-            (0x04 if self._fd else 0)
-            if message.frame_type is None
-            else message.frame_type
-        )
-        if flags & ~0x0C:
-            raise ValidationError("python-can supports only FD and BRS FrameType bits")
-        is_fd, brs = bool(flags & 0x04), bool(flags & 0x08)
-        if brs and not is_fd:
-            raise ValidationError("FrameType BRS bit requires the CAN FD bit")
-        if is_fd and not self._fd:
-            raise ValidationError("CAN FD message cannot be sent with fd=False")
-        dlc = (
-            message.dlc if message.dlc is not None else length_to_dlc(len(message.data))
-        )
-        if not is_fd and dlc > 8:
-            raise ValidationError("classic CAN frames cannot use a DLC greater than 8")
-        # Our DLC is encoded (0..15); python-can's dlc is the byte count.
-        wire_length = dlc_to_length(dlc)
+            raise TransportError("CAN FD backend is closed")
+        identifier, extended, data, flags = encode(message, self)
         try:
             self._bus.send(
                 can.Message(
-                    arbitration_id=message.arbitration_id,
-                    is_extended_id=message.is_extended_id,
-                    is_fd=is_fd,
-                    bitrate_switch=brs,
-                    data=message.data.ljust(wire_length, b"\x00"),
+                    arbitration_id=identifier,
+                    is_extended_id=extended,
+                    is_fd=bool(flags & 0x04),
+                    bitrate_switch=bool(flags & 0x08),
+                    data=data,
                     check=True,
                 ),
                 timeout=timeout_ms / 1000,
@@ -241,7 +220,7 @@ class PythonCANFDBackend:
     def receive(self, max_frames: int = 64, timeout_ms: int = 10) -> list[CANFDMessage]:
         """Deliver valid frames before reporting a later batch error on the next call."""
         if self._closed:
-            raise TransportError("python-can FD backend is closed")
+            raise TransportError("CAN FD backend is closed")
         positive_int(max_frames, "max_frames")
         if timeout_ms < 0:
             raise ValidationError("timeout_ms must be non-negative")
@@ -311,7 +290,8 @@ def _to_canfd_message(message: can.Message) -> CANFDMessage:
     if not message.is_fd and (message.dlc > 8 or message.bitrate_switch):
         raise TransportError("invalid classic CAN flags from python-can")
     timestamp = message.timestamp
-    return CANFDMessage(
+    return CANFDMessage._from_bus(
+        is_rx=message.is_rx,
         arbitration_id=message.arbitration_id,
         data=data,
         is_extended_id=message.is_extended_id,

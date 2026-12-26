@@ -70,6 +70,13 @@ class CANTransport(ManagedMessageTransport[can.Message]):
             or max_consecutive_errors <= 0
         ):
             raise ValidationError("max_consecutive_errors must be a positive int")
+        self._injected_dispatcher = dispatcher_factory is not None
+        self._native_default_driver = (
+            dispatcher_factory is None
+            and monotonic is time.monotonic
+            and max_consecutive_errors == DEFAULT_MAX_CONSECUTIVE_ERRORS
+        )
+        self._native_compatible = self._native_default_driver and route_key_of is None
         self._can_interface = CanInterface(interface_name, interface_type)
         if route_key_of is not None and not callable(route_key_of):
             raise ValidationError("route_key_of must be callable")

@@ -1,4 +1,4 @@
-"""Lazy pyserial backend; constructors never open a port or import pyserial."""
+"""Lazy native serial configuration. Constructors never open a port."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Protocol
 
-from ..errors import TransportError, ValidationError
+from ..errors import UnsupportedOperationError, ValidationError
 
 
 def positive_seconds(value: object, name: str) -> None:
@@ -101,40 +101,28 @@ SerialFactory = Callable[[SerialConfig], SerialPort]
 
 
 def open_serial(config: SerialConfig) -> SerialPort:
-    try:
-        import serial
-        from serial.rs485 import RS485Settings
-    except ImportError as error:
-        raise TransportError(
-            "RS485 requires pyserial; install linkerbot-transport[rs485]",
-            cause=error,
-        ) from error
-    port = serial.Serial(
-        port=config.port,
-        baudrate=config.baudrate,
-        bytesize=8,
-        parity=config.parity,
-        stopbits=config.stopbits,
-        timeout=config.read_timeout_s,
-        write_timeout=config.write_timeout_s,
-        **({"exclusive": True} if os.name == "posix" else {}),
-    )
-    try:
-        mode = config.rs485_mode
-        if mode is not None:
-            port.rs485_mode = RS485Settings(
-                rts_level_for_tx=mode.rts_level_for_tx,
-                rts_level_for_rx=mode.rts_level_for_rx,
-                delay_before_tx=mode.delay_before_tx,
-                delay_before_rx=mode.delay_before_rx,
+    """Open one exclusive C++ byte stream, with no Python serial fallback."""
+    from .. import _native
+
+    mode = config.rs485_mode
+    if mode is not None:
+        if mode.delay_before_tx or mode.delay_before_rx:
+            raise UnsupportedOperationError(
+                "Native RS485 direction delays are unsupported"
             )
-        port.reset_input_buffer()
-        return cast(SerialPort, port)
-    except BaseException as error:
-        try:
-            port.close()
-        except BaseException:
-            # Let a transport retain ownership if configuration and rollback
-            # both fail; preserve the original configuration exception.
-            setattr(error, "_failed_serial_port", port)
-        raise
+        if mode.rts_level_for_rx == mode.rts_level_for_tx:
+            raise UnsupportedOperationError("Native RS485 requires opposite RTS levels")
+    if config.baudrate > 4_000_000 or "\x00" in config.port:
+        raise ValidationError("invalid native serial port or baud rate")
+    try:
+        return _native.SerialPort(
+            config.port_identity if os.name == "nt" else config.port,
+            config.baudrate,
+            config.parity,
+            config.stopbits,
+            config.read_timeout_s,
+            config.write_timeout_s,
+            None if mode is None else mode.rts_level_for_tx,
+        )
+    except ValueError as error:
+        raise ValidationError(str(error), cause=error) from error

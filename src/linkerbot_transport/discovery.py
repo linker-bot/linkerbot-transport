@@ -63,51 +63,35 @@ class PythonCANEnumerationResult:
 
 
 def enumerate_pcan_channels() -> PythonCANEnumerationResult:
-    """Query attached channels using python-can's PCANBasic driver wrapper.
+    """Read the C++ PCANBasic channel table without initializing a handle."""
+    try:
+        from . import _native
 
-    Unlike ``detect_available_configs``, preserve driver-load/query failures.
-    Read the attached-channel table once, without trying to initialize handles
-    or guessing PCAN_USBBUS1..N. Windows and Linux PCANBasic are supported when
-    their driver implements PCAN_ATTACHED_CHANNELS.
-    """
-    try:
-        basic = importlib.import_module("can.interfaces.pcan.basic")
-    except Exception as error:
+        attached, diagnostics = _native.enumerate_pcan()
+    except ImportError as error:
         return _failed("pcan", "dependency", error)
-    try:
-        driver = basic.PCANBasic()
     except Exception as error:
         return _failed("pcan", "driver", error)
-    try:
-        status, attached = driver.GetValue(
-            basic.PCAN_NONEBUS, basic.PCAN_ATTACHED_CHANNELS
-        )
-        if status != basic.PCAN_ERROR_OK:
-            raise TransportError(f"PCAN_ATTACHED_CHANNELS failed with status {status}")
-        attached = tuple(attached)
-    except Exception as error:
-        return _failed("pcan", "scan", error)
 
-    names = {handle.value: name for name, handle in basic.PCAN_CHANNEL_NAMES.items()}
     channels: dict[str, PythonCANChannel] = {}
     rejected: set[str] = set()
     failures: list[PythonCANEnumerationFailure] = []
-    for item in attached:
-        name = names.get(getattr(item, "channel_handle", None))
+    for stage, message, name, status in diagnostics:
+        if name is not None:
+            rejected.add(name)
+        if status is not None:
+            message = f"{message} (status {status})"
+        failures.append(_failure("pcan", stage, message, name))
+    for name, fd, description, device_id, controller, condition, owned in attached:
         try:
-            if name is None:
-                raise TransportError(
-                    f"unknown PCAN channel handle {item.channel_handle}"
-                )
-            condition = item.channel_condition
-            if condition & basic.PCAN_CHANNEL_OCCUPIED:
+            if owned or condition & 2:
                 channels.pop(name, None)
                 rejected.add(name)
                 failures.append(
                     _failure("pcan", "busy", "PCAN channel is occupied", name)
                 )
                 continue
-            if not condition & basic.PCAN_CHANNEL_AVAILABLE:
+            if not condition & 1:
                 channels.pop(name, None)
                 rejected.add(name)
                 failures.append(
@@ -117,10 +101,10 @@ def enumerate_pcan_channels() -> PythonCANEnumerationResult:
             channel = PythonCANChannel(
                 interface="pcan",
                 channel=name,
-                supports_fd=bool(item.device_features & basic.FEATURE_FD_CAPABLE),
-                description=item.device_name.decode("latin-1"),
-                device_id=item.device_id,
-                controller_number=item.controller_number,
+                supports_fd=fd,
+                description=description.decode("latin-1"),
+                device_id=device_id,
+                controller_number=controller,
             )
             if name in channels and channels[name] != channel:
                 raise TransportError("conflicting PCAN enumeration entries")

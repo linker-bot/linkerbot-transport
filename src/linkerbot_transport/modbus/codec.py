@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import math
-import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from .. import _native
 from ..errors import DeviceFaultError, ValidationError
+from ..rs485.serial import positive_seconds
 
 
 def _integer(value: object, name: str, minimum: int, maximum: int) -> None:
@@ -38,35 +38,26 @@ class ModbusRequest:
     count: int = 1
     values: tuple[int, ...] = ()
     response_timeout_s: float = 0.2
+    _deadline_s: float | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         _integer(self.slave_id, "slave_id", 1, 247)
         _integer(self.function, "function", 0, 255)
-        if self.function not in (0x03, 0x04, 0x06, 0x10):
-            raise ValidationError("supported functions are 0x03, 0x04, 0x06, 0x10")
         _integer(self.address, "address", 0, 65535)
-        maximum = 125 if self.function in (0x03, 0x04) else 123
-        _integer(self.count, "count", 1, maximum)
-        if self.address + self.count > 65536:
-            raise ValidationError("register range exceeds address space")
+        _integer(self.count, "count", 1, 65535)
         if not isinstance(self.values, tuple):
             raise ValidationError("values must be a tuple")
         for value in self.values:
             _integer(value, "register value", 0, 65535)
-        if self.function in (0x03, 0x04):
-            if self.values:
-                raise ValidationError("read requests cannot contain values")
-        elif len(self.values) != self.count:
-            raise ValidationError("write values must match count")
-        if self.function == 0x06 and self.count != 1:
-            raise ValidationError("function 0x06 writes exactly one register")
-        if (
-            isinstance(self.response_timeout_s, bool)
-            or not isinstance(self.response_timeout_s, (int, float))
-            or not math.isfinite(self.response_timeout_s)
-            or self.response_timeout_s <= 0
-        ):
-            raise ValidationError("response_timeout_s must be finite and positive")
+        positive_seconds(self.response_timeout_s, "response_timeout_s")
+        if self._deadline_s is not None:
+            positive_seconds(self._deadline_s, "deadline")
+        try:
+            _native.modbus_validate(self)
+        except ValueError as error:
+            raise ValidationError(str(error), cause=error) from error
 
     @property
     def route_key(self) -> ModbusRouteKey:
@@ -113,112 +104,33 @@ class ModbusResponse:
 def crc16(data: bytes) -> int:
     """Return CRC-16/MODBUS (initial 0xFFFF, reflected polynomial 0xA001)."""
 
-    crc = 0xFFFF
-    for value in data:
-        crc ^= value
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
-    return crc
+    return _native.modbus_crc(data)
 
 
 def encode_request(request: ModbusRequest) -> bytes:
     if not isinstance(request, ModbusRequest):
         raise ValidationError("message must be ModbusRequest")
-    payload = struct.pack(
-        ">BBHH",
-        request.slave_id,
-        request.function,
-        request.address,
-        request.values[0] if request.function == 0x06 else request.count,
-    )
-    if request.function == 0x10:
-        payload += bytes((request.count * 2,)) + struct.pack(
-            f">{request.count}H", *request.values
-        )
-    return payload + crc16(payload).to_bytes(2, "little")
+    return _native.modbus_encode(request)
 
 
 def decode_response(request: ModbusRequest, frame: bytes) -> ModbusResponse | None:
     """Return a matching CRC-valid reply, or None for corrupt/unrelated bytes."""
 
-    if len(frame) < 5 or crc16(frame[:-2]) != int.from_bytes(frame[-2:], "little"):
-        return None
-    if frame[0] != request.slave_id:
-        return None
-    if frame[1] == request.function | 0x80:
-        if len(frame) == 5:
-            return ModbusResponse(request, frame, exception_code=frame[2])
-        return None
-    if frame[1] != request.function:
-        return None
-    if request.function in (0x03, 0x04):
-        if len(frame) != 5 + request.count * 2 or frame[2] != request.count * 2:
-            return None
-        return ModbusResponse(
-            request, frame, struct.unpack(f">{request.count}H", frame[3:-2])
-        )
-    expected = encode_request(request)
-    if request.function == 0x06:
-        return ModbusResponse(request, frame) if frame == expected else None
-    if len(frame) == 8 and frame[:6] == expected[:6]:
-        return ModbusResponse(request, frame)
-    return None
+    decoded = _native.modbus_decode(request, frame)
+    return None if decoded is None else ModbusResponse(request, *decoded)
 
 
 class RTUResponseFramer:
-    """Bounded incremental parser tolerant of partial reads and line noise.
+    """Incrementally extract CRC-valid frames with the native RTU parser.
 
     Supply the current request to preserve incomplete matching responses:
     register data can itself contain CRC-valid frame-shaped byte sequences.
     """
 
     def __init__(self) -> None:
-        self._buffer = bytearray()
+        self._framer = _native.RTUFramer()
 
     def feed(
         self, data: bytes, *, request: ModbusRequest | None = None
     ) -> tuple[bytes, ...]:
-        self._buffer.extend(data)
-        frames: list[bytes] = []
-        while len(self._buffer) >= 5:
-            for offset in range(len(self._buffer) - 4):
-                if not 1 <= self._buffer[offset] <= 247:
-                    continue
-                function = self._buffer[offset + 1]
-                if request is not None and (
-                    self._buffer[offset] != request.slave_id
-                    or function not in (request.function, request.function | 0x80)
-                ):
-                    continue
-                if function in (0x03, 0x04):
-                    count = self._buffer[offset + 2]
-                    if count == 0 or count > 250 or count % 2:
-                        continue
-                    if request is not None and count != request.count * 2:
-                        continue
-                    size = 5 + count
-                elif function in (0x06, 0x10):
-                    size = 8
-                elif function in (0x83, 0x84, 0x86, 0x90):
-                    size = 5
-                else:
-                    continue
-                if len(self._buffer) - offset < size:
-                    if request is not None:
-                        # Once an expected header starts, wait for its payload
-                        # and CRC rather than extracting frames from its data.
-                        del self._buffer[:offset]
-                        return tuple(frames)
-                    continue
-                candidate = bytes(self._buffer[offset : offset + size])
-                if crc16(candidate[:-2]) != int.from_bytes(candidate[-2:], "little"):
-                    continue
-                frames.append(candidate)
-                del self._buffer[: offset + size]
-                break
-            else:
-                break
-        # Keep only enough bytes for one incomplete maximum-sized RTU ADU.
-        if len(self._buffer) > 254:
-            del self._buffer[:-254]
-        return tuple(frames)
+        return self._framer.feed(data, request)

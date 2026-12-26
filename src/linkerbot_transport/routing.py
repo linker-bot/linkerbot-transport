@@ -52,6 +52,27 @@ class CANRouteKey:
 
 
 @dataclass(frozen=True, slots=True)
+class _MaskedCANRoute(CANRouteKey):
+    """One internal discovery group; exact routes retain precedence."""
+
+    mask: int
+
+    def __post_init__(self) -> None:
+        CANRouteKey.__post_init__(self)
+        maximum = 0x1FFFFFFF if self.is_extended_id else 0x7FF
+        if type(self.mask) is not int or not 0 <= self.mask <= maximum:
+            raise ValidationError("invalid CAN route mask")
+        if self.arbitration_id & ~self.mask:
+            raise ValidationError("CAN route ID has bits outside its mask")
+
+    def matches(self, key: CANRouteKey) -> bool:
+        return (
+            key.is_extended_id == self.is_extended_id
+            and key.arbitration_id & self.mask == self.arbitration_id
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class RoutedMessage(Generic[MessageT, RouteKeyT]):
     """One received message with immutable routing and connection metadata."""
 
@@ -371,6 +392,7 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
         self._monotonic = monotonic
         self._lock = threading.RLock()
         self._routes: dict[RouteKeyT, _RouteState[MessageT, RouteKeyT]] = {}
+        self._can_group: _MaskedCANRoute | None = None
         self._running = False
         self._generation = 0
         self._sequence = 0
@@ -502,11 +524,18 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
             capacity = queue_capacity
         if on_available is not None and not callable(on_available):
             raise ValidationError("on_available must be callable")
+        group = next(
+            (key for key in route_keys if isinstance(key, _MaskedCANRoute)), None
+        )
+        if group is not None and len(route_keys) != 1:
+            raise ValidationError("a masked CAN group must be subscribed separately")
         state: _RouteState[MessageT, RouteKeyT] | None = None
         try:
             with self._lock:
                 if not self._running:
                     raise ClosedError("receive router is closed")
+                if group is not None and self._can_group is not None:
+                    raise DeviceStateError("a masked CAN group is already registered")
                 if any(route_key in self._routes for route_key in route_keys):
                     raise DeviceStateError(
                         "one or more receive routes are already registered"
@@ -527,6 +556,8 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
                 for route_key in route_keys:
                     updated_routes[route_key] = state
                 self._routes = updated_routes
+                if group is not None:
+                    self._can_group = group
             return subscription
         except BaseException:
             if state is not None:
@@ -569,6 +600,14 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
                 self._stale_frames += 1
                 return False
             state = self._routes.get(route_key)
+            group = self._can_group
+            if (
+                state is None
+                and group is not None
+                and isinstance(route_key, CANRouteKey)
+                and group.matches(route_key)
+            ):
+                state = self._routes.get(group)
             if state is None:
                 self._route_misses += 1
                 return False
@@ -643,6 +682,8 @@ class ReceiveRouter(Generic[MessageT, RouteKeyT]):
                 for key in state.route_keys:
                     if self._routes.get(key) is state:
                         del self._routes[key]
+                        if key is self._can_group:
+                            self._can_group = None
         finally:
             self._queue_depth = sum(
                 len(state._items)
