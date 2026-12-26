@@ -194,7 +194,7 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
-          ref: ${{ inputs.arm_ref || inputs.dependency_ref || 'b9d1eb8da96e0cb2bed35baf5aaf5fe0f82fd32a' }}
+          ref: ${{ inputs.arm_ref || inputs.dependency_ref || 'f21c522b9406c8a293a263c8ca228b3695ea42cb' }}
       - uses: actions/checkout@v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
