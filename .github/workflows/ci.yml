@@ -188,7 +188,7 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-python-sdk
           path: .ci/hand
-          ref: ${{ inputs.hand_ref || inputs.dependency_ref || 'f3398eafd0586ed92c88888000f64b1340c2fd8f' }}
+          ref: ${{ inputs.hand_ref || inputs.dependency_ref || '67ed6d33a812bd5fa73f5321cedac1793428343e' }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
