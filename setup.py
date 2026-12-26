@@ -1,4 +1,4 @@
-"""Build the SDK bindings. Only transport-cpp is bundled in source releases."""
+"""Build all SDK bindings from local checkouts or a self-contained sdist."""
 
 import os
 import shutil
@@ -12,34 +12,72 @@ from setuptools.command.build_ext import build_ext
 from setuptools.command.sdist import sdist
 
 root = Path(__file__).resolve().parent
-bundled = root / "native" / "transport-cpp"
-default = bundled if bundled.is_dir() else root.parent / "linkerbot-transport-cpp"
-cpp = Path(os.environ.get("LINKERBOT_TRANSPORT_CPP", default)).resolve()
 
 
-def check_sources():
-    if not (cpp / "include/linkerbot/transport/runtime.hpp").is_file():
-        raise RuntimeError(
-            "Set LINKERBOT_TRANSPORT_CPP to a linkerbot-transport-cpp checkout"
+def sdk_source(name):
+    key = f"LINKERBOT_{name.upper()}_CPP"
+    if key in os.environ:
+        source = Path(os.environ[key]).resolve()
+        if not (source / "CMakeLists.txt").is_file():
+            raise RuntimeError(f"{key} must point to a C++ SDK checkout")
+        return source
+    for candidate in (
+        root / "native" / f"{name}-cpp",
+        root.parent / f"linkerbot-{name}-cpp",
+        root.parent / f"linkerbot-{name}-cpp-sdk",
+    ):
+        if (candidate / "CMakeLists.txt").is_file():
+            return candidate
+    raise RuntimeError(f"Set {key} to a linkerbot-{name}-cpp checkout")
+
+
+def bundle_sdk(name, destination):
+    source = sdk_source(name)
+    # Do not ship build trees, tests, private checkouts or untracked local code.
+    patterns = ["src/**/*.cpp", "src/**/*.hpp", "include/**/*.hpp"]
+    if name != "arm":
+        patterns += ["cmake/*.cmake", "cmake/*.cmake.in"]
+    if name == "transport":
+        patterns.append("compat/*.hpp")
+    files = {Path("CMakeLists.txt"), Path("LICENSE")}
+    if name != "arm":
+        files.add(Path("NOTICE"))
+    tracked = None
+    if (source / ".git").exists():
+        tracked = set(
+            subprocess.check_output(["git", "ls-files", "-z"], cwd=source)
+            .decode("utf-8")
+            .split("\0")
         )
+    for pattern in patterns:
+        for path in source.glob(pattern):
+            relative = path.relative_to(source)
+            if tracked is not None and relative.as_posix() not in tracked:
+                continue
+            if any(part.startswith(".") for part in relative.parts):
+                continue
+            files.add(relative)
+    for relative in sorted(files):
+        path = source / relative
+        if not path.is_file() or path.resolve() != path:
+            raise RuntimeError(f"Missing or linked SDK source: {path}")
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
 
 
 class SourceDistribution(sdist):
     def make_release_tree(self, base_dir, files):
-        check_sources()
         super().make_release_tree(base_dir, files)
-        destination = Path(base_dir) / "native" / "transport-cpp"
-        for name in ("src", "include", "cmake", "compat"):
-            shutil.copytree(cpp / name, destination / name, dirs_exist_ok=True)
-        for name in ("CMakeLists.txt", "LICENSE", "NOTICE"):
-            shutil.copy2(cpp / name, destination / name)
+        for name in ("transport", "hand", "arm"):
+            bundle_sdk(name, Path(base_dir) / "native" / f"{name}-cpp")
 
 
 class BuildNative(build_ext):
     def build_extension(self, ext):
         import pybind11
 
-        check_sources()
+        cpp = sdk_source("transport")
         build = Path(self.build_temp).resolve() / "native"
         output = Path(self.get_ext_fullpath(ext.name)).resolve().parent
         # Persist explicit SDK paths for CMake regeneration. Clear old overrides
@@ -53,13 +91,12 @@ class BuildNative(build_ext):
                 "cmeel.prefix/share/eigen3/cmake"
             )
             devices.append(f"-DEigen3_DIR:PATH={eigen}")
-        for key in ("LINKERBOT_HAND_CPP", "LINKERBOT_ARM_CPP"):
+        for name in ("hand", "arm"):
+            key = f"LINKERBOT_{name.upper()}_CPP"
             if key not in os.environ:
                 devices.append(f"-U{key}")
                 continue
-            source = Path(os.environ[key]).resolve()
-            if not (source / "CMakeLists.txt").is_file():
-                raise RuntimeError(f"{key} must point to a C++ SDK checkout")
+            source = sdk_source(name)
             devices.append(f"-D{key}:PATH={source}")
         subprocess.run(
             [
