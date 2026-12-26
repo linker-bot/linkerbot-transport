@@ -28,8 +28,9 @@ python -m pip check
 ### 从源码开发
 
 仅修改 Python 设备 SDK 时直接安装配套 wheel。编译原生扩展时，准备 C++17 编译器和 Python 开发头文件，把配套的
-`linkerbot-transport-cpp`、`linkerbot-hand-cpp`、`linkerbot-arm-cpp` 放到本仓库同级，或分别用
+`linkerbot-transport-cpp`、`linkerbot-hand-cpp-sdk`、`linkerbot-arm-cpp-sdk` 放到本仓库同级，或分别用
 `LINKERBOT_TRANSPORT_CPP`、`LINKERBOT_HAND_CPP`、`LINKERBOT_ARM_CPP` 指定绝对路径。版本选择见[构建说明](https://github.com/linker-bot/linkerbot-transport/blob/main/tools/wheels.md)。
+若同级已有 `linkerbot-hand-cpp` 或 `linkerbot-arm-cpp`，会优先使用这些目录，再查找带 `-sdk` 后缀的目录。
 pip 的隔离构建环境会安装 CMake、pybind11 和 Eigen 头文件。在本仓库执行：
 
 ```bash

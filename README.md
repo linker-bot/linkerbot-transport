@@ -34,9 +34,11 @@ python -m pip check
 ### Building from source
 
 Only needed to change the native extension. Place the matching
-`linkerbot-transport-cpp`, `linkerbot-hand-cpp`, and `linkerbot-arm-cpp`
+`linkerbot-transport-cpp`, `linkerbot-hand-cpp-sdk`, and `linkerbot-arm-cpp-sdk`
 checkouts beside this repository, or set `LINKERBOT_TRANSPORT_CPP`,
 `LINKERBOT_HAND_CPP`, and `LINKERBOT_ARM_CPP` to their absolute paths.
+Existing sibling directories named `linkerbot-hand-cpp` or `linkerbot-arm-cpp`
+take precedence over the corresponding `-sdk` directory.
 Use the same reviewed revisions as the wheel build. The compiler must support
 C++17 and have the Python development headers. pip installs CMake, pybind11
 and Eigen headers in its temporary build environment.

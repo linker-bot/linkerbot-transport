@@ -3,8 +3,6 @@
 使用 Python 3.10 或更新版本。以下示例假设源码仓库位于 `~/src`，使用名为
 `py-linkerbot` 的虚拟环境；editable 安装会直接使用源码目录的代码。
 
-先获取源码；如果已有本地仓库，可以跳过此步骤：
-
 请使用配套的 2.0.x 源码和 C++17 编译器，原生扩展会按以下目录名查找依赖。
 
 ```bash
@@ -12,8 +10,8 @@ mkdir -p ~/src
 cd ~/src
 git clone https://github.com/linker-bot/linkerbot-transport.git
 git clone https://github.com/linker-bot/linkerbot-transport-cpp.git
-git clone https://github.com/linker-bot/linkerbot-hand-cpp-sdk.git linkerbot-hand-cpp
-git clone https://github.com/linker-bot/linkerbot-arm-cpp-sdk.git linkerbot-arm-cpp
+git clone https://github.com/linker-bot/linkerbot-hand-cpp-sdk.git
+git clone https://github.com/linker-bot/linkerbot-arm-cpp-sdk.git
 ```
 
 ## uv
