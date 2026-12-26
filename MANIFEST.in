@@ -1,2 +1,5 @@
 include README_zh.md
 include CHANGELOG.md
+# Package binding sources only. setup.py adds the transport dependency; do
+# not pick up private device SDK checkouts placed below native/.
+include native/CMakeLists.txt native/*.hpp native/*.cpp
