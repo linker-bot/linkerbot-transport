@@ -7,13 +7,13 @@ runs:
     - uses: actions/checkout@v7
       with:
         repository: linker-bot/linkerbot-transport-cpp
-        ref: 9f8a314a61d36cca71dfbb7277aab75d61e050ba
+        ref: 0cce3fd44d24098cc1b34888da94061d130de659
         path: .ci/native/transport
         persist-credentials: false
     - uses: actions/checkout@v7
       with:
         repository: linker-bot/linkerbot-hand-cpp-sdk
-        ref: 5e75337dc94fbbf1734802f73a7adb36683f68f8
+        ref: 7f67ece78e4775e6cf56998121588507076e8c69
         path: .ci/native/hand
         persist-credentials: false
     - uses: actions/checkout@v7
