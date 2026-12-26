@@ -1,26 +1,105 @@
 # linkerbot-transport
 
 `linkerbot-transport` is the physical communication layer shared by Linkerbot
-device SDKs. It provides classic CAN, CAN FD, RS485 / Modbus RTU, exact receive routing, observable
+device SDKs. It provides classic CAN, CAN FD, exact receive routing, observable
 send results, shared connection leases, and bounded transmit scheduling.
 
-[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/README_zh.md)
+[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/main/README_zh.md)
 
-The package is independent of ROS, hand models, arm models, and kinematics.
-This README and the [guides](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/README.md) describe version 1.0.2.
+## Install
 
-## Install from PyPI
-
-Use Python 3.10 or newer in a virtual environment:
+Use Python 3.10 or newer. Installing a released device SDK pulls in the
+matching Transport wheel automatically. No compiler or separate C++ SDK is
+needed on supported platforms. Adapter drivers are still installed separately.
 
 ```bash
-python -m pip install --upgrade "linkerbot-transport[all]"
+python -m pip install linkerbot-hand
+python -m pip install "linkerbot-arm[kinetix]"
+```
+
+Pick the SDK you need. For Transport alone, install
+`"linkerbot-transport[all]"` or choose `[can]`, `[canfd]` or `[rs485]`.
+
+### Install matching 2.0.0 wheels
+
+To use local wheels, put the matching files in `./wheels` and install them
+in a clean virtual environment. Upgrade both SDKs together if they share an
+environment. Do not mix 1.x and 2.x.
+
+```bash
+python -m pip install --only-binary=linkerbot-transport --find-links ./wheels "linkerbot-hand==2.0.0" "linkerbot-arm[kinetix]==2.0.0" "linkerbot-transport==2.0.0"
 python -m pip check
 ```
 
-Select `[can]`, `[canfd]` or `[rs485]` for a specific backend; `[all]` includes all Python adapter dependencies. Vendor drivers and libraries are installed separately.
+### Building from source
 
-For SDK development, see [Installing from source](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/source-install.md).
+Only needed to change the native extension. Place the matching
+`linkerbot-transport-cpp`, `linkerbot-hand-cpp`, and `linkerbot-arm-cpp`
+checkouts beside this repository, or set `LINKERBOT_TRANSPORT_CPP`,
+`LINKERBOT_HAND_CPP`, and `LINKERBOT_ARM_CPP` to their absolute paths.
+Use the same reviewed revisions as the wheel build. The compiler must support
+C++17 and have the Python development headers. pip installs CMake, pybind11
+and Eigen headers in its temporary build environment.
+
+```bash
+python -m pip install -e ".[all]"
+```
+
+Rebuild after changing native sources. Only for standalone Transport development,
+`LINKERBOT_ALLOW_PARTIAL_NATIVE=1` permits missing device checkouts. Do not
+distribute such a build. See [wheel verification](https://github.com/linker-bot/linkerbot-transport/blob/main/tools/wheels.md).
+
+## C++ Transport and shared Arm and Hand channels
+
+Built-in SocketCAN, PCAN, SLCAN, MiniCANFD and RS485 drivers run in C++.
+The native Modbus RTU serial path reads and assembles replies in C++.
+Python exposes message types, protocol APIs, application tasks and callbacks.
+Explicit `virtual` channels connect to the python-can simulator. Tests may also
+inject adapters. Missing native support or unsupported physical configurations
+fail explicitly. There is no fallback to a Python hardware driver.
+
+Complete discovery before opening matching Arm and Hand SDKs. No backend
+environment variable is required. In one process, matching interface, channel,
+bitrate, frame mode and bus options share one native handle, reader and writer.
+Each device has its own receive routes and Python callback worker. Channels on
+one adapter remain separate. Separate processes and independently linked C++
+SDKs do not share this runtime. Driver I/O and submitted frame spacing run
+without the GIL. The matching Arm and Hand SDKs also run periodic CAN
+feedback, queued position trajectories and fixed hand transactions in
+native workers. Commands and polls use the same session and writer. A late
+poll skips missed ticks. The worker never fabricates new application targets.
+The extension collects completed sends in one pass per notification and returns
+hand cycle replies without rebuilding per-frame route envelopes. Python publishes
+Futures and snapshots, supplies application targets, invokes user callbacks
+and handles follow-up requests that depend on Python-decoded sensor data.
+User-supplied frame converters run on the calling thread, outside the native
+bus workers. A Python virtual driver or peer can still stall the simulated bus
+during GC.
+
+- Arm and Hand choose their own update rates. The writer rotates between
+  ready domains by batch. Each arm has a 2,000-frame FIFO budget. Hands
+  share a FIFO budget in batches (default 256, same limit required). Each
+  domain has 64 latest slots. A channel allows 5,000 pending batches of
+  up to 32 frames each.
+- A batch holds the writer across frame gaps. The final arm cooldown and
+  waits for hand replies leave it available to other devices. These policies
+  do not guarantee bandwidth shares or hard real-time deadlines.
+- At open, the SDKs check standard transmit IDs against the other native
+  devices on this channel. A custom HOP request ID can collide with a motor
+  even when reply IDs differ. Check addresses on the physical bus separately,
+  including before discovery and address changes.
+- Closing a device releases its own work. The last close releases the bus.
+  A live arm blocks a channel reset. Hand recovery checks before disconnecting,
+  preserving a running hand if an arm is already present. If an arm joins during
+  recovery, the runtime can still refuse the reset after the hand disconnects.
+  In that case close and reopen the hand. Detach all arms before a physical reset.
+- The runtime validates classic frames before delivery. Ten consecutive receive
+  errors fault the shared native channel. A closed endpoint reports its last
+  health snapshot with stopped queues, excluding subsequent peer traffic.
+
+Use `python -m pytest tests/test_native_can.py` for virtual checks. With both
+matching SDKs and integration fixtures available, also run
+`python -m pytest integration/tests/test_native_shared.py`.
 
 ## Select a backend
 
@@ -28,13 +107,12 @@ For SDK development, see [Installing from source](https://github.com/linker-bot/
 | --- | --- | --- | --- |
 | Classic CAN | `CANTransport` | `can0`, `PCAN_USBBUS1` | Linux SocketCAN, Windows PCAN |
 | Vendor CAN FD | `CANFDTransport` | MiniCANFD device/channel | Windows and Linux |
-| python-can CAN FD | `PythonCANFDTransport` | `COM5`, `/dev/ttyACM0` | SLCAN FD and python-can backends |
+| CAN FD | `PythonCANFDTransport` | `COM5`, `/dev/ttyACM0` | SLCAN FD and PCAN FD |
 | Linux SocketCAN FD | `SocketCANFDTransport` | `can0` | Linux |
-| RS485 / Modbus RTU | `ModbusRTUTransport` | `/dev/ttyUSB0`, `COM5` | Linux and Windows |
 
 Backend configuration, adapter prerequisites, frame conversion and validation
-are documented in [Backend configuration](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/python-can.md),
-[MiniCANFD](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/minicanfd.md), and [Adapter enumeration](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/adapter-enumeration.md).
+are documented in [Backend configuration](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/python-can.md),
+[MiniCANFD](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/minicanfd.md), and [Adapter enumeration](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/adapter-enumeration.md).
 
 ## Minimal lifecycle
 
@@ -66,19 +144,10 @@ Import transports from `linkerbot_transport.can` and
 confirm device execution. Receive routes are exact, bounded, and tied to one
 connection generation.
 
-Read [Transport runtime](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/runtime.md) for route subscriptions, health
+Read [Transport runtime](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/runtime.md) for route subscriptions, health
 metrics, receipts, latest-wins/FIFO arbitration, batch admission, and caller
-draining. The [documentation index](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/README.md) lists all guides.
+draining. The [documentation index](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/README.md) lists all guides.
 
 ## RS485 / Modbus RTU
 
-Install `linkerbot-transport[rs485]` for lazy serial support. See [RS485 transport](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/docs/rs485.md).
-
-## Contributing and license
-
-English and Chinese contributions are welcome. Follow the
-[Linkerbot contribution guide](https://github.com/linker-bot/.github/blob/main/CONTRIBUTING.md).
-Report vulnerabilities privately using the
-[organization security policy](https://github.com/linker-bot/.github/blob/main/SECURITY.md).
-
-Licensed under the [MIT License](https://github.com/linker-bot/linkerbot-transport/blob/1.0.2/LICENSE).
+Install `linkerbot-transport[rs485]` for lazy serial support. See [RS485 transport](https://github.com/linker-bot/linkerbot-transport/blob/main/docs/rs485.md).

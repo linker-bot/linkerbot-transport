@@ -5,10 +5,15 @@
 
 先获取源码；如果已有本地仓库，可以跳过此步骤：
 
+请使用配套的 2.0.x 源码和 C++17 编译器，原生扩展会按以下目录名查找依赖。
+
 ```bash
 mkdir -p ~/src
 cd ~/src
 git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-transport-cpp.git
+git clone https://github.com/linker-bot/linkerbot-hand-cpp-sdk.git linkerbot-hand-cpp
+git clone https://github.com/linker-bot/linkerbot-arm-cpp-sdk.git linkerbot-arm-cpp
 ```
 
 ## uv

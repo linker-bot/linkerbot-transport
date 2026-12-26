@@ -6,10 +6,15 @@ checkout's code.
 
 First clone the repository; skip this step if you already have a local checkout:
 
+Use matching 2.0.x sources and a C++17 compiler. The directory names below are used by the native build.
+
 ```bash
 mkdir -p ~/src
 cd ~/src
 git clone https://github.com/linker-bot/linkerbot-transport.git
+git clone https://github.com/linker-bot/linkerbot-transport-cpp.git
+git clone https://github.com/linker-bot/linkerbot-hand-cpp-sdk.git linkerbot-hand-cpp
+git clone https://github.com/linker-bot/linkerbot-arm-cpp-sdk.git linkerbot-arm-cpp
 ```
 
 ## uv
