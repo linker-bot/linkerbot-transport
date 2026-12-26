@@ -13,7 +13,7 @@ runs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-hand-cpp-sdk
-        ref: 38070bed9ebfe80efe256dee88606328b712b0fc
+        ref: ccfda01fca3aff62dd61bca30818ac970b6c0c77
         path: .ci/native/hand
         persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
