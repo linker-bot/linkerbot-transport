@@ -3,7 +3,6 @@
 import inspect
 import sys
 from contextlib import contextmanager
-from unittest.mock import Mock
 
 import can
 import pytest
@@ -12,7 +11,6 @@ from linkerbot_transport import SharedTransportPool
 from linkerbot_transport._python_can import _CHANNELS, ChannelClaim, rollback_bus_open
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.can.can import CANMessageDispatcher
-from linkerbot_transport.canfd import ctypes_backend as native
 from linkerbot_transport.canfd.python_can_backend import PythonCANFDBackend
 from linkerbot_transport.errors import TransportError, ValidationError
 
@@ -136,36 +134,6 @@ def test_rollback_retains_cleanup_owner_when_claim_release_is_interrupted(
         first.release()
 
 
-def test_native_release_interrupt_cannot_lose_or_double_consume_reference():
-    lib = Mock(spec=["LibCANbus_Init", "LibCANbus_Exit"])
-    lib.LibCANbus_Init.return_value = lib.LibCANbus_Exit.return_value = 0
-    first = native._lifecycle_acquire(lib)
-    second = native._lifecycle_acquire(lib)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            with interrupt_before(
-                native._lifecycle_release,
-                ["count = max(0, count - 1)", "if ref.owners:"],
-            ):
-                native._lifecycle_release(first)
-        native._lifecycle_release(first)
-        assert native._lifecycle_snapshot()[first.key] == 1
-        lib.LibCANbus_Exit.assert_not_called()
-        native._lifecycle_release(second)
-        assert first.key not in native._lifecycle_snapshot()
-        lib.LibCANbus_Exit.assert_called_once()
-        third = native._lifecycle_acquire(lib)
-        try:
-            native._lifecycle_release(first)
-            assert native._lifecycle_snapshot()[third.key] == 1
-            assert lib.LibCANbus_Exit.call_count == 1
-        finally:
-            native._lifecycle_release(third)
-    finally:
-        native._lifecycle_release(first)
-        native._lifecycle_release(second)
-
-
 def test_slcan_aliases_share_pool_key_and_resolved_driver_settings(monkeypatch):
     calls = []
 
@@ -207,3 +175,24 @@ def test_invalid_or_conflicting_slcan_baud_rejected_before_io(
 ):
     with pytest.raises(ValidationError):
         factory(channel, "slcan", bus_options=options)
+
+
+def test_retry_probe_cleanup_before_reconfiguring_channel():
+    claim = ChannelClaim("virtual", "retry-probe", ("discovery",))
+    attempts = []
+
+    def shutdown():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("adapter still stopping")
+
+    claim.defer_cleanup(shutdown)
+    with pytest.raises(OSError, match="still stopping"):
+        ChannelClaim("virtual", "retry-probe", ("native",))
+    assert not claim._released
+    replacement = ChannelClaim("virtual", "retry-probe", ("native",))
+    try:
+        assert replacement.first_owner and claim._released
+        assert len(attempts) == 2
+    finally:
+        replacement.release()

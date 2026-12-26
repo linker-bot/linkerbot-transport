@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+### Changed
+- Run built-in CAN, CAN FD and Modbus RTU communication in C++. Matching Hand and Arm sessions share one channel, reader and writer. Closing a device leaves its peers connected.
+- Include the native Hand and Arm bindings in the full Transport wheel. The package name, import name and installation extras are unchanged.
+
+### Fixed
+- Prevent a late RTU reply from satisfying the next read after a short timeout.
+- Preserve receive sequence numbers if recovery times out before resetting the channel, and notify observation-only subscribers when frames arrive.
+- Reject HOP response callbacks after their discovery exchange ends.
+
+### Migration
+- Upgrade Hand and Arm together with Transport when they share an environment. Use a full 2.x wheel for your Python version, operating system and architecture. A partial development build cannot run both device SDKs.
+
 ## [1.0.2] - 2026-12-22
 
 ### Fixed

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from linkerbot_transport import discovery
+from linkerbot_transport import _native, discovery
 from linkerbot_transport.errors import ValidationError
 
 
@@ -23,28 +23,31 @@ def pcan_entry(handle=1, *, condition=1, fd=True, name=b"PCAN-USB"):
 def fake_pcan(monkeypatch, entries=(), *, status=0, driver_error=None):
     queries = []
 
-    class Driver:
-        def __init__(self):
-            if driver_error is not None:
-                raise driver_error
+    def scan():
+        queries.append("enumerate")
+        if driver_error is not None:
+            raise driver_error
+        if status:
+            return [], [("scan", "PCAN_ATTACHED_CHANNELS failed", None, status)]
+        channels, diagnostics = [], []
+        for item in entries:
+            if item.channel_handle == 99:
+                diagnostics.append(("channel", "unknown handle", None, None))
+                continue
+            channels.append(
+                (
+                    f"PCAN_USBBUS{item.channel_handle}",
+                    bool(item.device_features),
+                    item.device_name,
+                    item.device_id,
+                    item.controller_number,
+                    item.channel_condition,
+                    False,
+                )
+            )
+        return channels, diagnostics
 
-        def GetValue(self, *args):
-            queries.append(args)
-            return status, entries
-
-    basic = SimpleNamespace(
-        PCANBasic=Driver,
-        PCAN_NONEBUS=0,
-        PCAN_ATTACHED_CHANNELS=42,
-        PCAN_ERROR_OK=0,
-        PCAN_CHANNEL_NAMES={
-            f"PCAN_USBBUS{value}": SimpleNamespace(value=value) for value in (1, 2, 3)
-        },
-        PCAN_CHANNEL_AVAILABLE=1,
-        PCAN_CHANNEL_OCCUPIED=2,
-        FEATURE_FD_CAPABLE=1,
-    )
-    monkeypatch.setattr(discovery.importlib, "import_module", lambda name: basic)
+    monkeypatch.setattr(_native, "enumerate_pcan", scan)
     return queries
 
 
@@ -58,7 +61,7 @@ def test_pcan_enumerates_native_names_capabilities_and_busy_diagnostics(monkeypa
         ),
     )
     result = discovery.enumerate_pcan_channels()
-    assert queries == [(0, 42)]
+    assert queries == ["enumerate"]
     assert [(c.channel, c.supports_fd) for c in result.channels] == [
         ("PCAN_USBBUS1", True),
         ("PCAN_USBBUS2", False),
@@ -166,6 +169,7 @@ def test_missing_optional_dependency_is_a_failure(enumerate_channels, monkeypatc
         raise ImportError("optional driver missing")
 
     monkeypatch.setattr(discovery.importlib, "import_module", missing)
+    monkeypatch.setattr(_native, "enumerate_pcan", lambda: missing("PCAN"))
     result = enumerate_channels()
     assert result.channels == ()
     assert result.failures[0].stage == "dependency"

@@ -57,6 +57,7 @@ jobs:
         run: |
           python -m pip install build twine packaging
           python .github/scripts/release.py prepare
+      - uses: ./.github/actions/native-sources
       - name: Build and check wheel and sdist
         env:
           VERSION: ${{ steps.prepare.outputs.version }}

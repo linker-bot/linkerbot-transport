@@ -2,14 +2,14 @@
 
 import ast
 import builtins
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import can
 import pytest
-import serial
 
-from linkerbot_transport import ErrorCode, SendReceipt
+from linkerbot_transport import ErrorCode, SendReceipt, _native
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.can.can import CANMessageDispatcher
 from linkerbot_transport.canfd import CANFDMessage, PythonCANFDTransport
@@ -17,28 +17,30 @@ from linkerbot_transport.errors import TimeoutError as SDKTimeout
 from linkerbot_transport.errors import TransportError
 
 
-class TimeoutPort:
+class TimeoutDriver:
     def __init__(self):
-        self.closed = False
+        self.closed = threading.Event()
+        self.error = _native.TimeoutError("explicit write timeout")
 
-    def read(self, size=1):
-        return b""
+    def read(self, timeout_ms):
+        self.closed.wait(timeout_ms / 1000)
+        return None
 
-    def write(self, data):
-        raise serial.SerialTimeoutException("explicit write timeout")
+    def write(self, identifier, extended, data, flags, timeout_ms):
+        raise self.error
 
     def close(self):
-        self.closed = True
+        self.closed.set()
 
 
 @pytest.mark.parametrize("fd", [False, True])
-def test_real_serial_backend_send_timeout_retains_sdk_code_and_cause(monkeypatch, fd):
-    port = TimeoutPort()
-    monkeypatch.setattr(serial, "serial_for_url", lambda *a, **kw: port)
+def test_native_slcan_send_timeout_retains_sdk_code_and_cause(monkeypatch, fd):
+    port = TimeoutDriver()
+    monkeypatch.setattr(_native, "RawCAN", lambda *args: port)
     transport = (
-        PythonCANFDTransport("timeout-fd", "serial", fd=False)
+        PythonCANFDTransport("timeout-fd", "slcan")
         if fd
-        else CANTransport("timeout-classic", "serial")
+        else CANTransport("timeout-classic", "slcan")
     )
     transport.open()
     try:
@@ -51,12 +53,12 @@ def test_real_serial_backend_send_timeout_retains_sdk_code_and_cause(monkeypatch
         with pytest.raises(SDKTimeout) as raised:
             receipt.result(timeout=0)
         assert raised.value.code is ErrorCode.TIMEOUT
-        assert isinstance(raised.value.cause, can.CanTimeoutError)
-        assert isinstance(raised.value.cause.__cause__, serial.SerialTimeoutException)
+        assert raised.value is port.error or raised.value.cause is port.error
+        assert receipt.done()
         assert transport.get_health().last_error_code is ErrorCode.TIMEOUT
     finally:
         transport.close()
-    assert port.closed
+    assert port.closed.is_set()
 
 
 @pytest.mark.parametrize(

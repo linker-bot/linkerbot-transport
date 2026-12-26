@@ -1,18 +1,16 @@
-"""Configuration snapshots and process-local ownership for python-can buses."""
+"""Configuration snapshots and process-local ownership for CAN channels."""
 
 from __future__ import annotations
 
 import logging
 import math
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .errors import TransportError, ValidationError
-
-if TYPE_CHECKING:
-    import can
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +90,7 @@ def normalize_channel_options(
 class _ChannelUse:
     settings: object
     owners: set[object] = field(default_factory=set)
+    deferred: dict[object, _FailedBusCleanup] = field(default_factory=dict)
 
     @property
     def count(self) -> int:
@@ -111,10 +110,16 @@ class ChannelClaim:
     """
 
     def __init__(self, interface: str, channel: str, settings: object) -> None:
-        if interface in ("pcan", "slcan") and not channel.startswith("/"):
-            channel = channel.upper()
+        channel = canonical_channel(interface, channel)
         self._key = (interface, channel)
         self._token = object()
+        # Never perform driver I/O under the process-wide channel lock. A
+        # concurrent opener can share the same idempotent cleanup owner.
+        with _CHANNEL_LOCK:
+            previous = _CHANNELS.get(self._key)
+            pending = tuple(previous.deferred.values()) if previous else ()
+        for owner in pending:
+            owner.stop()
         with _CHANNEL_LOCK:
             current = _CHANNELS.get(self._key)
             if current is not None:
@@ -126,6 +131,7 @@ class ChannelClaim:
             else:
                 current = _ChannelUse(settings)
                 _CHANNELS[self._key] = current
+            self.first_owner = not current.owners
             self._use = current
             current.owners.add(self._token)
 
@@ -133,39 +139,117 @@ class ChannelClaim:
     def _released(self) -> bool:
         return self._token not in self._use.owners
 
+    def defer_cleanup(self, shutdown: Callable[[], None]) -> None:
+        """Retain a failed probe until a later opener can finish shutdown."""
+        with _CHANNEL_LOCK:
+            if self._token in self._use.owners:
+                self._use.deferred[self._token] = _FailedBusCleanup(shutdown, self)
+
     def release(self) -> None:
         with _CHANNEL_LOCK:
             # One owner-specific idempotent mutation replaces count/flag writes.
             # Retrying after an interrupt cannot consume another handle's claim.
+            self._use.deferred.pop(self._token, None)
             self._use.owners.discard(self._token)
             if not self._use.owners and _CHANNELS.get(self._key) is self._use:
                 _CHANNELS.pop(self._key, None)
 
 
-def open_bus(*, channel: str, interface: str, **kwargs: Any) -> can.BusABC:
-    """Open explicit settings with local lifecycle fixes for affected drivers.
-
-    Import hardware backends only at open time. Direct backend construction
-    bypasses python-can's ambient configuration, just like ignore_config=True.
-    No global python-can registry or driver class is patched.
-    """
-    if interface == "slcan":
-        from ._slcan import ManagedSlcanBus
-
-        return ManagedSlcanBus(channel=channel, **kwargs)
+def canonical_channel(interface: str, channel: str) -> str:
     if interface == "pcan":
-        from ._pcan import ManagedPcanBus
+        from . import _native
 
-        return ManagedPcanBus(channel=channel, **kwargs)
-    import can
+        return _native.pcan_channel_name(_native.pcan_channel_handle(channel.upper()))
+    if interface == "slcan" and not channel.startswith("/"):
+        return channel.upper()
+    return channel
 
-    return can.Bus(channel=channel, interface=interface, ignore_config=True, **kwargs)
+
+class _NativeBus:
+    """Adapt direct I/O and probes to transport-cpp's buffered CAN dispatcher."""
+
+    def __init__(
+        self,
+        *,
+        channel,
+        interface,
+        bitrate,
+        receive_own_messages,
+        fd=False,
+        data_bitrate=0,
+        timing=None,
+        **options,
+    ):
+        from . import _native
+
+        if fd or timing is not None:
+            from .canfd._native import driver_options
+
+            options = driver_options(
+                interface,
+                options,
+                () if timing is None else tuple(dict(timing).items()),
+            )
+        else:
+            options = {k: str(v) for k, v in options.items()}
+        self._raw = _native.RawCAN(
+            interface,
+            canonical_channel(interface, channel),
+            bitrate,
+            receive_own_messages,
+            options,
+            fd,
+            data_bitrate if fd else 0,
+        )
+
+    def recv(self, timeout=0.01):
+        import can
+
+        packet = self._raw.read(math.ceil(timeout * 1000))
+        if packet is None:
+            return None
+        identifier, extended, data, flags, _, rx, epoch = packet
+        return can.Message(
+            arbitration_id=identifier,
+            is_extended_id=extended,
+            data=data,
+            timestamp=time.time() if epoch is None else epoch,
+            is_rx=rx,
+            is_fd=bool(flags & 4),
+            bitrate_switch=bool(flags & 8),
+        )
+
+    def send(self, message, timeout=None):
+        if message.is_remote_frame or message.is_error_frame:
+            raise ValidationError("native CAN supports only data frames")
+        flags = (4 if message.is_fd else 0) | (8 if message.bitrate_switch else 0)
+        self._raw.write(
+            message.arbitration_id,
+            message.is_extended_id,
+            bytes(message.data),
+            flags,
+            None if timeout is None else math.ceil(timeout * 1000),
+        )
+
+    def shutdown(self):
+        self._raw.close()
+
+
+def open_bus(*, channel: str, interface: str, **kwargs: Any):
+    """Physical buses always use transport-cpp. Virtual is an in-process simulator."""
+    if interface == "virtual":
+        import can
+
+        return can.Bus(
+            channel=channel, interface="virtual", ignore_config=True, **kwargs
+        )
+    return _NativeBus(channel=channel, interface=interface, **kwargs)
 
 
 def rollback_bus_open(error: BaseException, claim: ChannelClaim) -> None:
     """Retain partially constructed buses until their resources are released."""
     bus = getattr(error, "_failed_bus", None)
-    owner = _FailedBusCleanup(bus, claim)
+    owner = _FailedBusCleanup(bus.shutdown if bus is not None else None, claim)
     try:
         owner.stop()
     except BaseException as cleanup_error:
@@ -180,8 +264,10 @@ def rollback_bus_open(error: BaseException, claim: ChannelClaim) -> None:
 class _FailedBusCleanup:
     """Cleanup-only dispatcher for a bus that failed before workers existed."""
 
-    def __init__(self, bus: can.BusABC | None, claim: ChannelClaim) -> None:
-        self._bus = bus
+    def __init__(
+        self, shutdown: Callable[[], None] | None, claim: ChannelClaim
+    ) -> None:
+        self._shutdown = shutdown
         self._claim = claim
         self._lock = threading.Lock()
         self._closed = False
@@ -189,8 +275,8 @@ class _FailedBusCleanup:
     def stop(self) -> None:
         with self._lock:
             if not self._closed:
-                if self._bus is not None:
-                    self._bus.shutdown()
+                if self._shutdown is not None:
+                    self._shutdown()
                 self._closed = True
             self._claim.release()
 

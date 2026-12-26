@@ -1,6 +1,6 @@
 """CANFD message types and DLC conversion helpers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 from linkerbot_transport.errors import ValidationError
@@ -91,6 +91,15 @@ class CANFDMessage:
     is_extended_id: bool = True
     frame_type: int | None = None
     timestamp: int | None = None
+    # Driver metadata, not part of the payload or public constructor.
+    is_rx: bool = field(default=True, init=False, compare=False, repr=False)
+
+    @classmethod
+    def _from_bus(cls, *, is_rx: bool, **kwargs) -> "CANFDMessage":
+        message = cls(**kwargs)
+        if is_rx is False:
+            object.__setattr__(message, "is_rx", False)
+        return message
 
     def __post_init__(self) -> None:
         data = _normalize_data(self.data)
@@ -182,16 +191,9 @@ def _validate_byte(value: object, name: str) -> None:
 class CANFDBackend(Protocol):
     """Minimal device interface required by ``CANFDMessageDispatcher``.
 
-    The dispatcher does not care which library actually moves bytes on the
-    wire; it just needs something that can send a frame, receive a batch of
-    frames, and clean up. Concrete implementations in this package:
-
-    - ``CANFDInterface`` (``ctypes_backend.py``) — vendor ``libcanbus.so`` /
-      ``HCanbus.dll``, the original backend used by L30 and O20.
-    - ``SocketCANFDBackend`` (``socketcan_backend.py``) — Linux SocketCAN in
-      CAN FD mode via python-can.
-    - ``PythonCANFDBackend`` (``python_can_backend.py``) — python-can backends,
-      including SLCAN with CANable 2.0 FD extensions.
+    Physical buses use C++ drivers. ``CANFDInterface`` exposes the MiniCANFD
+    vendor API. ``SocketCANFDBackend`` and ``PythonCANFDBackend`` preserve the
+    original message and channel settings for SocketCAN, PCAN and SLCAN.
 
     Tests can pass a hand-rolled fake satisfying this protocol; isinstance
     checks work because the protocol is ``@runtime_checkable``.

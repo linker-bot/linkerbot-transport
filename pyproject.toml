@@ -1,6 +1,6 @@
 [project]
 name = "linkerbot-transport"
-version = "1.0.2"
+version = "2.0.0"
 description = "Transport and concurrency primitives for Linkerbot device SDKs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Typing :: Typed",
 ]
 
@@ -33,8 +34,18 @@ rs485 = ["pyserial>=3.5,<4.0"]
 all = ["python-can[serial]>=4.6.1,<5.0", "pyserial>=3.5,<4.0"]
 
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "wheel", "pybind11>=3,<4", "cmake>=3.18", "cmeel-eigen==3.4.1"]
 build-backend = "setuptools.build_meta"
+
+[tool.cibuildwheel]
+build = "cp3{10,11,12,13,14}-{manylinux_x86_64,manylinux_aarch64,win_amd64}"
+archs = ["native"]
+test-extras = ["all"]
+test-command = "python -m pip check && python -I {project}/tools/check_installed.py"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 
 [dependency-groups]
 dev = [

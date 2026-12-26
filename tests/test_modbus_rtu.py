@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 
 import pytest
 
-from linkerbot_transport import SendOutcome, TransportState
+from linkerbot_transport import SendOutcome, TransportState, _native
 from linkerbot_transport.errors import (
     ClosedError,
     DeviceNotReadyError,
     TimeoutError,
     TransportError,
+    UnsupportedOperationError,
     ValidationError,
 )
 from linkerbot_transport.modbus import (
@@ -356,9 +358,8 @@ def test_failed_open_can_be_closed_and_retried() -> None:
     assert transport.get_health().state is TransportState.CLOSED
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires POSIX pseudo-terminals")
-def test_real_pyserial_backend_exchanges_rtu_frames_over_a_pseudo_terminal() -> None:
-    pytest.importorskip("serial")
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native serial PTYs")
+def test_native_backend_exchanges_rtu_frames_over_a_pseudo_terminal() -> None:
     import pty
     import select
 
@@ -387,25 +388,120 @@ def test_real_pyserial_backend_exchanges_rtu_frames_over_a_pseudo_terminal() -> 
     assert not any(t.name == f"modbus-rtu:{port}" for t in threading.enumerate())
 
 
-def test_native_direction_setup_failure_closes_serial_port(monkeypatch) -> None:
-    serial = pytest.importorskip("serial")
-    pytest.importorskip("serial.rs485")
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native serial PTYs")
+def test_native_receiver_completes_before_python_waits_for_the_reply() -> None:
+    import pty
 
-    class UnsupportedDirection(SerialStub):
-        @property
-        def rs485_mode(self):
-            return None
+    master, slave = pty.openpty()
+    transport = ModbusRTUTransport(os.ttyname(slave))
+    try:
+        transport.open()
+        route = transport.subscribe_route(ModbusRouteKey(1))
+        request = ModbusRequest(1, 4, 0, 2, response_timeout_s=0.1)
+        reply = frame(bytes.fromhex("01 04 04 00 0A 00 14"))
+        old_interval = sys.getswitchinterval()
+        try:
+            # Hold the GIL past the wire deadline. C++ must capture the reply
+            # independently of Python route publication and receipt handling.
+            sys.setswitchinterval(1.0)
+            assert transport.send(request).result().outcome is SendOutcome.DISPATCHED
+            os.write(master, reply)
+            end = time.monotonic() + 0.15
+            while time.monotonic() < end:
+                pass
+            response = route.receive(timeout_s=1).message
+            assert response.request is request
+            assert response.frame == reply
+            assert response.registers == (10, 20)
+            assert response.exception_code is None
+        finally:
+            sys.setswitchinterval(old_interval)
+    finally:
+        transport.close()
+        os.close(master)
+        os.close(slave)
 
-        @rs485_mode.setter
-        def rs485_mode(self, value):
-            raise ValueError("driver does not support RS485 RTS")
 
-    config = SerialConfig("unsupported", rs485_mode=RS485Mode())
-    port = UnsupportedDirection(config)
-    monkeypatch.setattr(serial, "Serial", lambda **kwargs: port)
-    with pytest.raises(ValueError, match="does not support RS485 RTS"):
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native serial PTYs")
+def test_serial_releases_exclusive_port_after_kernel_rts_setup_failure() -> None:
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    name = os.ttyname(slave)
+    try:
+        with pytest.raises(TransportError, match="kernel RS485"):
+            open_serial(SerialConfig(name, rs485_mode=RS485Mode()))
+        port = open_serial(SerialConfig(name))
+        try:
+            assert isinstance(port, _native.SerialPort)
+            os.write(master, b"abc")
+            wait_until(lambda: port.in_waiting == 3)
+            assert port.read(2) == b"ab"
+            assert port.in_waiting == 1
+            port.reset_input_buffer()
+            assert not port.in_waiting
+            assert port.write(b"xyz") == 3
+            assert select.select([master], [], [], 1)[0]
+            assert os.read(master, 3) == b"xyz"
+        finally:
+            port.close()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        RS485Mode(delay_before_tx=0.01),
+        RS485Mode(delay_before_rx=0.01),
+        RS485Mode(rts_level_for_tx=False, rts_level_for_rx=False),
+    ],
+)
+def test_native_serial_rejects_unsupported_rts_before_open(mode) -> None:
+    with pytest.raises(UnsupportedOperationError):
+        open_serial(SerialConfig("unused", rs485_mode=mode))
+
+
+def test_native_serial_preserves_line_settings_and_driver_error(monkeypatch) -> None:
+    opened = []
+
+    def open_port(*args):
+        opened.append(args)
+        raise _native.SerialError("missing adapter")
+
+    monkeypatch.setattr(_native, "SerialPort", open_port)
+    mode = RS485Mode(rts_level_for_tx=False, rts_level_for_rx=True)
+    config = SerialConfig("COM7", 230400, "O", 2, 0.1, 0.3, mode)
+    with pytest.raises(TransportError, match="missing adapter"):
         open_serial(config)
-    assert port.closed
+    assert opened == [("COM7", 230400, "O", 2, 0.1, 0.3, False)]
+
+
+def test_native_receiver_discards_unrelated_data_and_reports_exception() -> None:
+    port = SerialStub(SerialConfig("injected"))
+    pending = ModbusRequest(1, 3, 0, 1, response_timeout_s=0.05)
+    transport = ModbusRTUTransport(
+        port.config, serial_factory=lambda _: port, late_response_guard_s=0.005
+    )
+    exception = frame(bytes.fromhex("01 83 02"))
+    try:
+        transport.open()
+        route = transport.subscribe_route(pending.route_key)
+        transport.send(pending).result()
+        port.inject(frame(bytes.fromhex("02 03 02 00 01")) + b"noise" + exception)
+        response = route.receive(timeout_s=1).message
+        assert response.request is pending
+        assert response.frame == exception
+        assert response.registers == ()
+        assert response.exception_code == 2
+        transport.send(pending).result()
+        wait_until(lambda: transport.get_health().last_error_code is not None)
+        with pytest.raises(TimeoutError):
+            route.receive(timeout_s=0)
+    finally:
+        transport.close()
 
 
 def test_reset_input_failure_faults_the_connection_and_closes_cleanly() -> None:
@@ -536,22 +632,9 @@ def test_failed_worker_start_keeps_port_owned_when_rollback_also_fails(
     assert port.closed
 
 
-def test_serial_setup_failure_keeps_port_owned_when_rollback_also_fails(
-    monkeypatch,
-) -> None:
-    serial = pytest.importorskip("serial")
-    pytest.importorskip("serial.rs485")
-
+def test_serial_setup_failure_keeps_port_owned_when_rollback_also_fails() -> None:
     class RetryClosePort(SerialStub):
         close_calls = 0
-
-        @property
-        def rs485_mode(self):
-            return None
-
-        @rs485_mode.setter
-        def rs485_mode(self, mode):
-            raise ValueError("driver rejected native RTS")
 
         def close(self):
             self.close_calls += 1
@@ -561,8 +644,16 @@ def test_serial_setup_failure_keeps_port_owned_when_rollback_also_fails(
 
     config = SerialConfig("setup-rollback", rs485_mode=RS485Mode())
     port = RetryClosePort(config)
-    monkeypatch.setattr(serial, "Serial", lambda **kwargs: port)
-    transport = ModbusRTUTransport(config)
+
+    def failed_setup(config):
+        error = ValueError("driver rejected native RTS")
+        try:
+            port.close()
+        except OSError:
+            setattr(error, "_failed_serial_port", port)
+        raise error
+
+    transport = ModbusRTUTransport(config, serial_factory=failed_setup)
     with pytest.raises(TransportError, match="driver rejected native RTS"):
         transport.open()
     with pytest.raises(DeviceNotReadyError, match="failed dispatcher"):
@@ -650,7 +741,7 @@ def test_receipt_and_response_deadline_include_wire_time_and_direction_delays(
 
         def write(self, data):
             written = super().write(data)
-            self.wrote_at = time.monotonic()
+            self.wrote_at = time.perf_counter()
             timer = threading.Timer(submission_time + 0.02, self.inject, (response,))
             timers.append(timer)
             timer.start()
@@ -659,6 +750,9 @@ def test_receipt_and_response_deadline_include_wire_time_and_direction_delays(
     timers = []
     port = TimedPort(config)
     transport = ModbusRTUTransport(config, serial_factory=lambda _: port)
+    # Stamp both ends with the same high-resolution clock. On Windows 3.10
+    # monotonic() can round a 71.875 ms wire interval down to 62.5 ms.
+    transport._monotonic = time.perf_counter
     try:
         transport.open()
         route = transport.subscribe_route(ModbusRouteKey(1))

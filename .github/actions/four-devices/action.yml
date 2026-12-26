@@ -81,6 +81,7 @@ runs:
         "${python_command[@]}" -m pip install -r "./${TRANSPORT_PATH}/requirements/ci-test.txt"
         "${python_command[@]}" -m pip install "./${TRANSPORT_PATH}[all]" "./${HAND_PATH}" "$arm_package"
         "${python_command[@]}" -m pip check
+        "${python_command[@]}" -I "./${TRANSPORT_PATH}/tools/check_installed.py"
         "${python_command[@]}" -c 'import linkerbot_hand, linkerbot_arm, linkerbot_transport, pinocchio; print(pinocchio.__version__)'
     - name: Four-channel cross-SDK offline integration tests
       shell: bash

@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .. import _native
 from .._managed import ManagedMessageTransport
-from ..errors import ClosedError, TimeoutError, TransportError, ValidationError
+from .._native_tx import native_time
+from ..errors import TimeoutError, TransportError, ValidationError
 from ..rs485.serial import SerialConfig, SerialFactory, open_serial, positive_seconds
 from .codec import (
     ModbusRequest,
     ModbusResponse,
-    RTUResponseFramer,
-    decode_response,
     encode_request,
 )
 
@@ -31,46 +30,27 @@ class ModbusRTUTransportKey:
     bus_acquire_timeout_s: float
 
 
-@dataclass(slots=True)
-class _RTUBusTiming:
-    """Quiet deadlines survive dispatcher replacement on this transport.
-
-    Access is under the active dispatcher's condition; lifecycle serialization
-    stops that dispatcher before allowing a replacement to use these values.
-    """
-
-    not_before: float = 0.0
-    discard_until: float = 0.0
-
-
 class _RTUDispatcher:
     def __init__(
         self,
         config: SerialConfig,
         factory: SerialFactory,
         *,
-        inter_frame_s: float,
-        late_response_guard_s: float,
         on_bus_error: Callable[[Exception], None],
         on_timeout: Callable[[Exception], None],
         bus_acquire_timeout_s: float,
-        timing: _RTUBusTiming,
+        timing: _native.RTUTiming,
     ) -> None:
         self._config = config
-        self._inter_frame_s = inter_frame_s
-        self._late_response_guard_s = late_response_guard_s
         self._on_bus_error = on_bus_error
         self._on_timeout = on_timeout
-        self._bus_acquire_timeout_s = bus_acquire_timeout_s
-        self._condition = threading.Condition(threading.RLock())
-        self._bus_changed = threading.Event()
-        self._stopped = False
-        self._pending: ModbusRequest | None = None
-        self._deadline = 0.0
-        self._timing = timing
         self._callbacks: set[Callable[[ModbusResponse], None]] = set()
+        self._lock = threading.Lock()
+        self._bus: _native.RTUDispatcher | None = None
+        # The thread hosts the blocking C++ receive loop; Python is only
+        # re-entered for complete responses, errors and explicitly injected I/O.
         self._thread = threading.Thread(
-            target=self._receive, name=f"modbus-rtu:{config.port}", daemon=True
+            target=self._serve, name=f"modbus-rtu:{config.port}", daemon=True
         )
         try:
             self._port = factory(config)
@@ -87,10 +67,10 @@ class _RTUDispatcher:
             if classified is error:
                 raise
             raise classified from error
-        # Drain replies from an earlier connection, including a different
-        # transport instance that previously owned this physical port.
-        self._quarantine_from(time.monotonic())
         try:
+            self._bus = _native.RTUDispatcher(
+                self._port, timing, config.write_timeout_s, bus_acquire_timeout_s
+            )
             self._thread.start()
         except BaseException as error:
             classified = (
@@ -108,124 +88,30 @@ class _RTUDispatcher:
                 raise
             raise classified from error
 
-    def _quarantine_from(self, deadline: float) -> None:
-        self._timing.discard_until = max(
-            self._timing.discard_until, deadline + self._late_response_guard_s
-        )
-        self._timing.not_before = max(
-            self._timing.not_before, self._timing.discard_until
-        )
-
     def subscribe(self, callback: Callable[[ModbusResponse], None]) -> None:
-        with self._condition:
+        with self._lock:
             self._callbacks.add(callback)
 
     def unsubscribe(self, callback: Callable[[ModbusResponse], None]) -> None:
-        with self._condition:
+        with self._lock:
             self._callbacks.discard(callback)
 
     def send_now(self, request: ModbusRequest) -> None:
-        frame = encode_request(request)
-        self._acquire_bus()
+        if not isinstance(request, ModbusRequest):
+            raise ValidationError("message must be ModbusRequest")
+        assert self._bus is not None
         try:
-            # Drop anything that predates this request. Ownership remains held
-            # through the response deadline, even after send() returns its receipt.
-            try:
-                self._port.reset_input_buffer()
-                self._pending = request
-                bits = 1 + 8 + self._config.stopbits + (self._config.parity != "N")
-                submission_time = len(frame) * bits / self._config.baudrate
-                mode = self._config.rs485_mode
-                if mode is not None:
-                    submission_time += mode.delay_before_tx + mode.delay_before_rx
-                self._deadline = (
-                    time.monotonic() + submission_time + request.response_timeout_s
-                )
-                written = self._port.write(frame)
-                if written != len(frame):
-                    raise TransportError(
-                        f"short serial write: {written} of {len(frame)} bytes"
-                    )
-                # write() can complete before the adapter finishes transmission.
-                submitted_at = time.monotonic() + submission_time
-                self._deadline = submitted_at + request.response_timeout_s
-                self._notify_waiters()
-            except Exception as error:
-                self._quarantine_from(
-                    max(time.monotonic(), self._deadline)
-                    if self._pending is not None
-                    else time.monotonic()
-                )
-                self._pending = None
-                self._stopped = True
-                self._notify_waiters()
-                self._on_bus_error(error)
-                raise
-            # The receipt starts callers' response windows. Release the lock
-            # while awaiting estimated TX completion so RX and close can run.
-            # A valid reply proves submission finished, even if write() had
-            # already spent part of this conservative estimate transmitting.
-            while not self._stopped and self._pending is request:
-                remaining = submitted_at - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._condition.wait(remaining)
-            if self._stopped:
-                raise ClosedError("RTU connection stopped during transmission")
-        finally:
-            self._condition.release()
-
-    def _notify_waiters(self) -> None:
-        # Rotate under the condition lock: admissions can wait without an
-        # unbounded Condition.wait() lock reacquisition behind another write.
-        self._bus_changed.set()
-        self._bus_changed = threading.Event()
-        self._condition.notify_all()
-
-    def _acquire_bus(self) -> None:
-        """Return holding the serial lock, with the whole admission bounded."""
-        deadline = time.monotonic() + self._bus_acquire_timeout_s
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("RTU bus acquisition timed out before transmission")
-            if not self._condition.acquire(
-                timeout=min(remaining, threading.TIMEOUT_MAX)
-            ):
-                continue
-            try:
-                if self._stopped:
-                    raise ClosedError("RTU connection is stopping")
-                now = time.monotonic()
-                remaining = deadline - now
-                if remaining <= 0:
-                    raise TimeoutError(
-                        "RTU bus acquisition timed out before transmission"
-                    )
-                quiet_remaining = self._timing.not_before - now
-                if self._pending is None and quiet_remaining <= 0:
-                    return
-                changed = self._bus_changed
-                wait_s = (
-                    remaining
-                    if self._pending is not None
-                    else min(remaining, quiet_remaining)
-                )
-            except BaseException:
-                self._condition.release()
-                raise
-            self._condition.release()
-            changed.wait(min(wait_s, threading.TIMEOUT_MAX))
+            self._bus.send(request, native_time(request._deadline_s))
+        except _native.RTUAdmissionTimeout:
+            # No transmission was attempted; this is not a link failure.
+            raise
+        except Exception as error:
+            self._on_bus_error(error)
+            raise
 
     def stop(self) -> None:
-        with self._condition:
-            if self._pending is not None:
-                self._quarantine_from(max(time.monotonic(), self._deadline))
-            self._stopped = True
-            self._pending = None
-            self._notify_waiters()
-        # Closing wakes platform serial reads; read_timeout also bounds backends
-        # that do not support asynchronous cancellation.
+        if self._bus is not None:
+            self._bus.stop()
         try:
             self._port.close()
         finally:
@@ -233,77 +119,32 @@ class _RTUDispatcher:
                 self._thread.ident is not None
                 and self._thread is not threading.current_thread()
             ):
-                self._thread.join(timeout=max(1.0, self._config.read_timeout_s * 2))
+                self._thread.join(
+                    timeout=min(
+                        threading.TIMEOUT_MAX, max(1.0, self._config.read_timeout_s * 2)
+                    )
+                )
                 if self._thread.is_alive():
                     raise TransportError("RTU receive worker did not stop")
 
-    def _receive(self) -> None:
-        framer = RTUResponseFramer()
+    def _serve(self) -> None:
+        assert self._bus is not None
         try:
-            while True:
-                with self._condition:
-                    if self._stopped:
-                        return
-                    # Reads and writes share this lock so pre-request bytes
-                    # cannot cross reset_input_buffer into the next request.
-                    waiting = self._port.in_waiting
-                    data = self._port.read(min(waiting, 256)) if waiting else b""
-                    now = time.monotonic()
-                    timed_out: ModbusRequest | None = None
-                    deliveries: list[tuple[ModbusResponse, tuple[Callable, ...]]] = []
-                    if self._pending is not None and now >= self._deadline:
-                        timed_out = self._pending
-                        self._pending = None
-                        self._quarantine_from(now)
-                        framer = RTUResponseFramer()
-                        self._notify_waiters()
-                    if self._pending is None:
-                        if data:
-                            # Quarantine late traffic; it cannot satisfy a new
-                            # request. Continuous noise also prevents bus reuse.
-                            self._timing.not_before = max(
-                                self._timing.not_before, now + self._inter_frame_s
-                            )
-                            if now < self._timing.discard_until:
-                                self._quarantine_from(now)
-                        framer = RTUResponseFramer()
-                    else:
-                        for frame in framer.feed(data, request=self._pending):
-                            response = decode_response(self._pending, frame)
-                            if response is None:
-                                continue
-                            self._pending = None
-                            self._timing.not_before = now + self._inter_frame_s
-                            deliveries.append((response, tuple(self._callbacks)))
-                            framer = RTUResponseFramer()
-                            self._notify_waiters()
-                            break
-                    if not data and timed_out is None:
-                        # in_waiting already bounds each read. A serial read
-                        # timeout is not a suitable buffered-data poll interval.
-                        wait_s = min(self._config.read_timeout_s, 0.005)
-                        if self._pending is not None:
-                            wait_s = min(wait_s, max(0.0, self._deadline - now))
-                        self._condition.wait(wait_s)
-                if timed_out is not None:
-                    self._on_timeout(
-                        TimeoutError(
-                            f"Modbus slave {timed_out.slave_id} response timed out"
-                        )
-                    )
-                for response, callbacks in deliveries:
-                    for callback in callbacks:
-                        callback(response)
+            self._bus.serve(self._publish)
         except Exception as error:
-            with self._condition:
-                if self._stopped:
-                    return
-                if self._pending is not None:
-                    self._quarantine_from(max(time.monotonic(), self._deadline))
-                self._stopped = True
-                self._pending = None
-                self._notify_waiters()
             self._on_bus_error(error)
+
+    def _publish(self, request: ModbusRequest, decoded: tuple | None) -> None:
+        if decoded is None:
+            self._on_timeout(
+                TimeoutError(f"Modbus slave {request.slave_id} response timed out")
+            )
+            return
+        response = ModbusResponse(request, *decoded)
+        with self._lock:
+            callbacks = tuple(self._callbacks)
+        for callback in callbacks:
+            callback(response)
 
 
 class ModbusRTUTransport(ManagedMessageTransport):
@@ -337,18 +178,15 @@ class ModbusRTUTransport(ManagedMessageTransport):
             raise ValidationError("set baudrate in SerialConfig when passing a config")
         positive_seconds(late_response_guard_s, "late_response_guard_s")
         positive_seconds(bus_acquire_timeout_s, "bus_acquire_timeout_s")
-        bits = 1 + 8 + config.stopbits + (config.parity != "N")
-        minimum_gap = (
-            0.00175 if config.baudrate > 19200 else 3.5 * bits / config.baudrate
-        )
-        gap = minimum_gap if inter_frame_s is None else inter_frame_s
-        positive_seconds(gap, "inter_frame_s")
-        if gap < minimum_gap:
-            raise ValidationError("inter_frame_s is shorter than the RTU minimum")
+        if inter_frame_s is not None:
+            positive_seconds(inter_frame_s, "inter_frame_s")
         if serial_factory is not None and not callable(serial_factory):
             raise ValidationError("serial_factory must be callable")
         self.serial_config = config
-        timing = _RTUBusTiming()
+        try:
+            timing = _native.RTUTiming(config, late_response_guard_s, inter_frame_s)
+        except ValueError as error:
+            raise ValidationError(str(error), cause=error) from error
         self._key = ModbusRTUTransportKey(
             config.port_identity,
             # Normalize aliases so /dev/serial/by-id and /dev/ttyUSBn can share.
@@ -362,7 +200,7 @@ class ModbusRTUTransport(ManagedMessageTransport):
                 config.rs485_mode,
             ),
             late_response_guard_s,
-            gap,
+            timing.inter_frame_s,
             None if serial_factory is None else id(serial_factory),
             bus_acquire_timeout_s,
         )
@@ -374,8 +212,6 @@ class ModbusRTUTransport(ManagedMessageTransport):
             return _RTUDispatcher(
                 config,
                 open_serial if serial_factory is None else serial_factory,
-                inter_frame_s=gap,
-                late_response_guard_s=late_response_guard_s,
                 on_bus_error=on_bus_error,
                 on_timeout=on_timeout,
                 bus_acquire_timeout_s=bus_acquire_timeout_s,

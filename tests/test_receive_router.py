@@ -56,6 +56,25 @@ def test_routes_only_to_exact_key_with_generation_and_time_metadata() -> None:
     router.close()
 
 
+def test_close_never_compares_non_can_keys_to_a_can_group() -> None:
+    class Address(int):
+        __hash__ = int.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            if not isinstance(other, Address):
+                raise TypeError("unrelated address type")
+            return int.__eq__(self, other)
+
+    router = ReceiveRouter[Address, Address](lambda address: address)
+    router.open(generation=1)
+    notified = threading.Event()
+    route = router.subscribe(Address(3), on_available=notified.set)
+    router.close()
+    assert notified.is_set()
+    with pytest.raises(ClosedError):
+        route.try_receive()
+
+
 def test_route_miss_and_key_error_are_counted_without_delivery() -> None:
     def key_of(message: str) -> str:
         if message == "malformed":

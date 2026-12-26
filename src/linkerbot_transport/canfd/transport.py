@@ -27,7 +27,7 @@ from .socketcan_backend import (
     DEFAULT_NOMINAL_BITRATE,
     SocketCANFDBackend,
 )
-from .types import CANFDBackend, CANFDConfigOptions, CANFDMessage, dlc_to_length
+from .types import CANFDConfigOptions, CANFDMessage, dlc_to_length
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +38,41 @@ class CANFDTransportKey:
     channel_index: int
     library_path: str | None
     config: CANFDConfigOptions
+
+
+def _vendor_key(
+    device_index: int,
+    channel_index: int,
+    library_path: str | Path | None,
+    config: CANFDConfigOptions | None,
+) -> CANFDTransportKey:
+    """Normalize one MiniCANFD profile for both managed and direct opens."""
+    if not isinstance(device_index, int) or isinstance(device_index, bool):
+        raise ValidationError("device_index must be int")
+    if not isinstance(channel_index, int) or isinstance(channel_index, bool):
+        raise ValidationError("channel_index must be int")
+    if device_index < 0:
+        raise ValidationError("device_index must be non-negative")
+    if channel_index < 0:
+        raise ValidationError("channel_index must be non-negative")
+    if device_index > 0xFFFFFFFF or channel_index > 0xFFFFFFFF:
+        raise ValidationError("device_index and channel_index must fit uint32")
+    if platform.system() == "Windows" and channel_index != 0:
+        raise ValidationError(
+            "Windows uses device_index as devNum; channel_index must be 0"
+        )
+    normalized_path = (
+        None
+        if library_path is None
+        else os.path.abspath(os.path.expanduser(library_path))
+    )
+    normalized_config = config or CANFDConfigOptions()
+    return CANFDTransportKey(
+        device_index,
+        channel_index,
+        normalized_path,
+        normalized_config,
+    )
 
 
 class CANFDTransport(ManagedMessageTransport[CANFDMessage]):
@@ -60,63 +95,33 @@ class CANFDTransport(ManagedMessageTransport[CANFDMessage]):
         dispatcher_factory: DispatcherFactory[CANFDMessage] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        if not isinstance(device_index, int) or isinstance(device_index, bool):
-            raise ValidationError("device_index must be int")
-        if not isinstance(channel_index, int) or isinstance(channel_index, bool):
-            raise ValidationError("channel_index must be int")
-        if device_index < 0:
-            raise ValidationError("device_index must be non-negative")
-        if channel_index < 0:
-            raise ValidationError("channel_index must be non-negative")
-        if device_index > 0xFFFFFFFF or channel_index > 0xFFFFFFFF:
-            raise ValidationError("device_index and channel_index must fit uint32")
-        if platform.system() == "Windows" and channel_index != 0:
-            raise ValidationError(
-                "Windows uses device_index as devNum; channel_index must be 0"
-            )
         if (
             not isinstance(max_consecutive_errors, int)
             or isinstance(max_consecutive_errors, bool)
             or max_consecutive_errors <= 0
         ):
             raise ValidationError("max_consecutive_errors must be a positive int")
-        normalized_path = (
-            None
-            if library_path is None
-            else os.path.abspath(os.path.expanduser(library_path))
+        self._key = _vendor_key(device_index, channel_index, library_path, config)
+        self._injected_dispatcher = dispatcher_factory is not None
+        self._native_compatible = (
+            not self._injected_dispatcher
+            and monotonic is time.monotonic
+            and max_consecutive_errors == DEFAULT_MAX_CONSECUTIVE_ERRORS
         )
-        normalized_config = config or CANFDConfigOptions()
-        self._key = CANFDTransportKey(
-            device_index,
-            channel_index,
-            normalized_path,
-            normalized_config,
-        )
-
         if dispatcher_factory is None:
 
             def create(
                 on_bus_error: Callable[[Exception], None],
             ) -> CANFDMessageDispatcher:
-                try:
-                    return CANFDMessageDispatcher(
-                        device_index=device_index,
-                        channel_index=channel_index,
-                        library_path=normalized_path,
-                        config=normalized_config,
-                        on_bus_error=on_bus_error,
-                        max_consecutive_errors=max_consecutive_errors,
-                        start_send_worker=False,
-                    )
-                except BaseException as error:
-                    failed_interface = getattr(error, "_failed_interface", None)
-                    if failed_interface is not None:
-                        setattr(
-                            error,
-                            "_failed_dispatcher",
-                            _FailedInterfaceCleanup(failed_interface),
-                        )
-                    raise
+                return CANFDMessageDispatcher(
+                    device_index=device_index,
+                    channel_index=channel_index,
+                    library_path=self._key.library_path,
+                    config=self._key.config,
+                    on_bus_error=on_bus_error,
+                    max_consecutive_errors=max_consecutive_errors,
+                    start_send_worker=False,
+                )
 
             resolved_factory: DispatcherFactory[CANFDMessage] = create
         else:
@@ -133,20 +138,6 @@ class CANFDTransport(ManagedMessageTransport[CANFDMessage]):
         """Return the default key used to share this physical channel."""
 
         return self._key
-
-
-class _FailedInterfaceCleanup:
-    """Keep an unreturned vendor handle reachable through managed close/recover."""
-
-    def __init__(self, interface: CANFDBackend) -> None:
-        self._interface = interface
-
-    def stop(self) -> None:
-        self._interface.close()
-
-    def unsubscribe(self, callback: Callable[[CANFDMessage], None]) -> None:
-        # Opening failed before a dispatcher or any subscription existed.
-        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,10 +167,10 @@ class PythonCANFDTransportKey:
 
 
 class PythonCANFDTransport(ManagedMessageTransport[CANFDMessage]):
-    """Explicit-lifecycle CAN FD via python-can (SLCAN, SocketCAN, PCAN, etc.).
+    """Explicit-lifecycle native CAN FD with python-can compatible settings.
 
-    SLCAN requires CANable 2.0 FD extensions and the serial dependency. Its
-    nominal/data bitrates are translated into BitTimingFd for python-can.
+    SLCAN requires CANable 2.0 FD extensions. The native driver uses the
+    nominal and data bitrates supported by the firmware.
     ``bus_options`` accepts immutable scalar driver settings such as
     ``tty_baudrate``. Explicit timing is copied; it must match both bitrates.
     """
@@ -219,6 +210,12 @@ class PythonCANFDTransport(ManagedMessageTransport[CANFDMessage]):
             receive_own_messages,
             options,
             timing_values,
+        )
+        self._injected_dispatcher = dispatcher_factory is not None
+        self._native_compatible = (
+            not self._injected_dispatcher
+            and monotonic is time.monotonic
+            and max_consecutive_errors == DEFAULT_MAX_CONSECUTIVE_ERRORS
         )
         if dispatcher_factory is None:
 
@@ -310,6 +307,12 @@ class SocketCANFDTransport(ManagedMessageTransport[CANFDMessage]):
             receive_own_messages,
         )
 
+        self._injected_dispatcher = dispatcher_factory is not None
+        self._native_compatible = (
+            not self._injected_dispatcher
+            and monotonic is time.monotonic
+            and max_consecutive_errors == DEFAULT_MAX_CONSECUTIVE_ERRORS
+        )
         if dispatcher_factory is None:
 
             def create(

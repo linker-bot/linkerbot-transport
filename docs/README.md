@@ -1,6 +1,6 @@
 # Documentation
 
-These guides describe version 1.0.2. Install it using the
+These guides describe the current `main` source. Install it using the
 [English README](../README.md) or [中文 README](../README_zh.md).
 
 The detailed guides are grouped by the task being solved:
@@ -17,5 +17,3 @@ and code identifiers remain in their source spelling.
 
 For serial devices, see [RS485 / Modbus RTU](rs485.md) or
 [RS485 与 Modbus RTU](rs485_zh.md).
-
-For development, see [Source installation](source-install.md) or [源码安装教程](source-install_zh.md).

@@ -1,6 +1,6 @@
 """Linux SocketCAN FD backend for ``CANFDMessageDispatcher``.
 
-Wraps python-can's ``socketcan`` interface in CAN FD mode. Unlike the ctypes
+Opens a native SocketCAN interface in CAN FD mode. Unlike the MiniCANFD
 backend (vendor ``libcanbus.so`` / ``HCanbus.dll``) which configures the
 adapter bitrate from the SDK at open time, SocketCAN's bitrate lives at the
 kernel level and is configured once via ``ip link``. Multiple processes share
@@ -80,7 +80,7 @@ class SocketCANFDBackend(PythonCANFDBackend):
 
     Implements :class:`linkerbot_transport.canfd.CANFDBackend`. Construct one of
     these and pass it to :class:`CANFDMessageDispatcher` via ``interface=`` to
-    use SocketCAN instead of the vendor ctypes backend.
+    use SocketCAN instead of the vendor backend.
     """
 
     def __init__(
@@ -108,7 +108,7 @@ class SocketCANFDBackend(PythonCANFDBackend):
             auto_reconfigure: When True, the backend will run ``ip link``
                 itself if the link is missing or has mismatched parameters.
                 Requires ``CAP_NET_ADMIN`` (typically root). Default False.
-            receive_own_messages: Forwarded to ``can.Bus``; whether the bus
+            receive_own_messages: Whether the bus
                 echoes locally-sent frames back through ``recv()``.
 
         Raises:
@@ -129,64 +129,68 @@ class SocketCANFDBackend(PythonCANFDBackend):
         )
 
     def _ensure_link_state(self, *, auto_reconfigure: bool) -> None:
-        state = _read_link_state(self._channel)
-        if state is None:
-            if auto_reconfigure:
-                _bring_up(self._channel, self._bitrate, self._data_bitrate, self._fd)
-                return
-            setup_cmd = _format_setup_command(
-                self._channel, self._bitrate, self._data_bitrate, self._fd
-            )
-            raise TransportError(
-                f"SocketCAN channel {self._channel!r} is not configured. Run:\n"
-                f"  {setup_cmd}\n"
-                f"or pass auto_reconfigure=True (requires CAP_NET_ADMIN)."
-            )
-        # A mismatched name may belong to Ethernet, a bridge or vcan. Never
-        # take an existing interface down until its CAN kind is confirmed.
-        if state.kind != "can":
-            raise TransportError(
-                f"SocketCAN channel {self._channel!r} is not a CAN interface "
-                f"(kind={state.kind!r}); refusing to change its configuration"
-            )
-        if state.matches(
-            bitrate=self._bitrate, data_bitrate=self._data_bitrate, fd=self._fd
-        ):
-            if state.up:
-                return
-            if auto_reconfigure:
-                _bring_up(self._channel, self._bitrate, self._data_bitrate, self._fd)
-                return
-            setup_cmd = _format_setup_command(
-                self._channel, self._bitrate, self._data_bitrate, self._fd
-            )
-            raise TransportError(
-                f"SocketCAN channel {self._channel!r} is configured but down. Run:\n"
-                f"  {setup_cmd}\n"
-                f"or pass auto_reconfigure=True."
-            )
+        ensure_link_state(
+            self._channel,
+            self._bitrate,
+            self._data_bitrate,
+            self._fd,
+            auto_reconfigure=auto_reconfigure,
+        )
+
+
+def ensure_link_state(
+    channel: str, bitrate: int, data_bitrate: int, fd: bool, *, auto_reconfigure: bool
+) -> None:
+    state = _read_link_state(channel)
+    if state is None:
         if auto_reconfigure:
-            if state.up:
-                _bring_down(self._channel)
-            _bring_up(self._channel, self._bitrate, self._data_bitrate, self._fd)
+            _bring_up(channel, bitrate, data_bitrate, fd)
             return
-        if state.up:
-            reconfigure_cmd = _format_reconfigure_command(
-                self._channel, self._bitrate, self._data_bitrate, self._fd
-            )
-        else:
-            reconfigure_cmd = _format_setup_command(
-                self._channel, self._bitrate, self._data_bitrate, self._fd
-            )
-        state_name = "up" if state.up else "down"
+        setup_cmd = _format_setup_command(channel, bitrate, data_bitrate, fd)
         raise TransportError(
-            f"SocketCAN channel {self._channel!r} is {state_name} but parameters mismatch. "
-            f"Current: bitrate={state.bitrate}, data_bitrate={state.data_bitrate}, "
-            f"fd={state.fd}. Wanted: bitrate={self._bitrate}, "
-            f"data_bitrate={self._data_bitrate}, fd={self._fd}.\n"
-            f"Run:\n  {reconfigure_cmd}\n"
+            f"SocketCAN channel {channel!r} is not configured. Run:\n"
+            f"  {setup_cmd}\n"
+            f"or pass auto_reconfigure=True (requires CAP_NET_ADMIN)."
+        )
+    # A mismatched name may belong to Ethernet, a bridge or vcan. Never
+    # take an existing interface down until its CAN kind is confirmed.
+    if state.kind != "can":
+        raise TransportError(
+            f"SocketCAN channel {channel!r} is not a CAN interface "
+            f"(kind={state.kind!r}); refusing to change its configuration"
+        )
+    if state.matches(bitrate=bitrate, data_bitrate=data_bitrate, fd=fd):
+        if state.up:
+            return
+        if auto_reconfigure:
+            _bring_up(channel, bitrate, data_bitrate, fd)
+            return
+        setup_cmd = _format_setup_command(channel, bitrate, data_bitrate, fd)
+        raise TransportError(
+            f"SocketCAN channel {channel!r} is configured but down. Run:\n"
+            f"  {setup_cmd}\n"
             f"or pass auto_reconfigure=True."
         )
+    if auto_reconfigure:
+        if state.up:
+            _bring_down(channel)
+        _bring_up(channel, bitrate, data_bitrate, fd)
+        return
+    if state.up:
+        reconfigure_cmd = _format_reconfigure_command(
+            channel, bitrate, data_bitrate, fd
+        )
+    else:
+        reconfigure_cmd = _format_setup_command(channel, bitrate, data_bitrate, fd)
+    state_name = "up" if state.up else "down"
+    raise TransportError(
+        f"SocketCAN channel {channel!r} is {state_name} but parameters mismatch. "
+        f"Current: bitrate={state.bitrate}, data_bitrate={state.data_bitrate}, "
+        f"fd={state.fd}. Wanted: bitrate={bitrate}, "
+        f"data_bitrate={data_bitrate}, fd={fd}.\n"
+        f"Run:\n  {reconfigure_cmd}\n"
+        f"or pass auto_reconfigure=True."
+    )
 
 
 def _format_setup_command(

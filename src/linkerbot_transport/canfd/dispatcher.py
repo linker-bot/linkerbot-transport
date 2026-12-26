@@ -92,7 +92,7 @@ class CANFDMessageDispatcher:
         """Initialize dispatcher threads for one CANFD interface.
 
         ``interface`` accepts any object satisfying ``CANFDBackend`` (the
-        ctypes ``CANFDInterface`` and the new SocketCAN FD backend both do).
+        native ``CANFDInterface`` and the SocketCAN FD backend both do).
         When omitted, the dispatcher constructs a vendor ``CANFDInterface``
         using ``device_index`` / ``channel_index`` / ``library_path`` / ``config``,
         preserving the original behaviour.
