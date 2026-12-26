@@ -2,11 +2,12 @@
 
 import threading
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 import can
 import pytest
 
-from linkerbot_transport import _native, native
+from linkerbot_transport import _native, _native_tx, native
 from linkerbot_transport.can import CANRouteKey, CANTransport, SendOutcome
 from linkerbot_transport.contracts import TransportState
 from linkerbot_transport.errors import (
@@ -68,6 +69,24 @@ def channel(request, monkeypatch):
                 return device
 
             yield attach, buses, peer
+
+
+def test_native_receive_budget_and_event_order_within_one_coarse_tick(monkeypatch):
+    # Python still reads 100.000 while the native counter has advanced 9 ms.
+    monkeypatch.setattr(_native_tx, "_COARSE_CLOCK", True)
+    monkeypatch.setattr(_native_tx, "_OFFSET", 90.0)
+    monkeypatch.setattr(_native_tx, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(_native_tx, "_native", SimpleNamespace(now=lambda: 10.009))
+
+    def receive(deadline):
+        assert deadline == pytest.approx(10.014, abs=1e-9)
+        return None
+
+    inbox = SimpleNamespace(health=lambda: (False, 1), receive=receive)
+    route = native._Subscription(inbox, [CANRouteKey(40, False)], None, False)
+    assert _native_tx.python_time(10.008) < _native_tx.monotonic()
+    with pytest.raises(TimeoutError):
+        route.receive(timeout_s=0.005)
 
 
 def test_native_shared_bus_routes_masked_and_exact_replies_across_device_close(channel):
@@ -821,7 +840,6 @@ def test_shared_driver_keeps_both_endpoints_running_while_python_holds_gil(
     """The native loopback, TX scheduling and RX timestamps must not enter Python."""
     import ctypes
     import sys
-    import time
 
     if sys.platform == "win32":
         pause, delay = ctypes.PyDLL("kernel32").Sleep, 300
@@ -864,9 +882,9 @@ def test_shared_driver_keeps_both_endpoints_running_while_python_holds_gil(
             stage = ([frame(40)], 0, 0.1, [(40, False, b"", b"")])
             hand_cycle.set_poll("angles", 0.02, [stage, stage])
             hand_cycle.resume()
-            start = time.monotonic()
+            start = _native_tx.monotonic()
             pause(delay)
-            end = time.monotonic()
+            end = _native_tx.monotonic()
             hand_cycle.pause()
             arm_cycle.stop()
             ticks = []
@@ -889,9 +907,9 @@ def test_shared_driver_keeps_both_endpoints_running_while_python_holds_gil(
             )
             for device, _, identifier, count, identity in streams
         ]
-        start = time.monotonic()
+        start = _native_tx.monotonic()
         pause(delay)  # PyDLL retains the GIL for the whole call.
-        end = time.monotonic()
+        end = _native_tx.monotonic()
         for (device, inbox, identifier, count, _), ticket in zip(streams, tickets):
             ticket.result(timeout=1)
             replies = [inbox.receive(timeout_s=1) for _ in range(count)]

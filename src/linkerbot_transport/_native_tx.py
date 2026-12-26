@@ -25,6 +25,18 @@ if not hasattr(_native.Ticket, "completed_results"):
 
 # steady_clock and time.monotonic need not use the same epoch.
 _OFFSET = time.monotonic() - _native.now()
+_COARSE_CLOCK = time.get_clock_info("monotonic").implementation.startswith(
+    "GetTickCount"
+)
+
+
+def monotonic() -> float:
+    """Read 'now' on the same timeline as projected native events."""
+    # On Windows, GetTickCount64 can stay unchanged for ~16 ms while
+    # steady_clock advances. A fixed epoch offset alone cannot order them.
+    if _COARSE_CLOCK:
+        return _native.now() + _OFFSET
+    return time.monotonic()
 
 
 def python_time(value):
@@ -301,7 +313,7 @@ class NativeEndpoint:
                 in_flight_frames=in_flight,
                 oldest_pending_age_s=None
                 if oldest is None
-                else max(0, time.monotonic() - python_time(oldest)),
+                else max(0, monotonic() - python_time(oldest)),
             )
 
     def close(self):

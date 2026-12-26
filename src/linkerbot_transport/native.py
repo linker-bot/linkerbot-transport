@@ -171,10 +171,10 @@ class _Subscription:
         )
 
     def receive(self, *, timeout_s=None):
-        from ._native_tx import native_time
+        from ._native_tx import monotonic, native_time
 
         _validate_timeout(timeout_s)
-        until = None if timeout_s is None else native_time(time.monotonic() + timeout_s)
+        until = None if timeout_s is None else native_time(monotonic() + timeout_s)
         packet = self._inbox.receive(until)
         if packet is None:
             raise TimeoutError("no routed message received before timeout")
@@ -547,7 +547,7 @@ class NativeDevice:
                 self._session.check_recovery_allowed()
 
     def recover(self):
-        from ._native_tx import native_time
+        from ._native_tx import monotonic, native_time
 
         # TransportRuntime checks reset blockers before touching the queue.
         # A refused reset leaves both the session and pending work intact.
@@ -557,7 +557,7 @@ class NativeDevice:
                 raise ClosedError("finish closing the previous session")
             try:
                 self._session = self._profile.recover(
-                    old, native_time(time.monotonic() + self._timeout)
+                    old, native_time(monotonic() + self._timeout)
                 )
             except BaseException:
                 self._accepting = self._accepting and old.health()[0]
@@ -565,7 +565,7 @@ class NativeDevice:
             self._accepting = True
 
     def get_health(self):
-        from ._native_tx import python_time
+        from ._native_tx import monotonic, python_time
 
         with self._lock:
             if self._closed_health is not None:
@@ -587,7 +587,7 @@ class NativeDevice:
             field = "last_successful_" + direction + "_s"
             ts = health[field] = python_time(health[field])
             health[direction + "_age_s"] = (
-                None if ts is None else max(0, time.monotonic() - ts)
+                None if ts is None else max(0, monotonic() - ts)
             )
         health["last_error"] = health["last_error"] or None
         health["last_error_code"] = (
@@ -599,7 +599,7 @@ class NativeDevice:
         return self.tx.get_health()
 
     def close(self):
-        from ._native_tx import native_time
+        from ._native_tx import monotonic, native_time
 
         with self._lifecycle:
             with self._lock:
@@ -620,7 +620,7 @@ class NativeDevice:
                         _LOG.warning(
                             "native CAN health unavailable on close", exc_info=True
                         )
-            until = time.monotonic() + self._timeout
+            until = monotonic() + self._timeout
             if not self._stopped:
                 session.close(native_time(until))
                 with self._lock:
@@ -632,7 +632,7 @@ class NativeDevice:
         # A callback may itself close the device. Never join while holding
         # the lifecycle lock or let a concurrent closer retire a new session.
         if thread and thread is not threading.current_thread():
-            thread.join(max(0, until - time.monotonic()))
+            thread.join(max(0, until - monotonic()))
             if thread.is_alive():
                 raise TimeoutError("native CAN notification thread has not stopped")
         with self._lifecycle, self._lock:
