@@ -9,6 +9,7 @@
 - Include the native Hand and Arm bindings in the full Transport wheel. The package name, import name and installation extras are unchanged.
 
 ### Fixed
+- Align Windows receive, recovery and shutdown timing with native event timestamps even when Python uses a coarse system clock.
 - Prevent a late RTU reply from satisfying the next read after a short timeout.
 - Preserve receive sequence numbers if recovery times out before resetting the channel, and notify observation-only subscribers when frames arrive.
 - Reject HOP response callbacks after their discovery exchange ends.

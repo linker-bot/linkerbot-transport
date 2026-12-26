@@ -33,7 +33,8 @@ python -m pip check
 
 ### Building from source
 
-Only needed to change the native extension. Place the matching
+The published source archive includes all three C++ SDKs. To build from a
+Git checkout instead, place the matching
 `linkerbot-transport-cpp`, `linkerbot-hand-cpp-sdk`, and `linkerbot-arm-cpp-sdk`
 checkouts beside this repository, or set `LINKERBOT_TRANSPORT_CPP`,
 `LINKERBOT_HAND_CPP`, and `LINKERBOT_ARM_CPP` to their absolute paths.
