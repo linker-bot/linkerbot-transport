@@ -741,7 +741,7 @@ def test_receipt_and_response_deadline_include_wire_time_and_direction_delays(
 
         def write(self, data):
             written = super().write(data)
-            self.wrote_at = time.monotonic()
+            self.wrote_at = time.perf_counter()
             timer = threading.Timer(submission_time + 0.02, self.inject, (response,))
             timers.append(timer)
             timer.start()
@@ -750,6 +750,9 @@ def test_receipt_and_response_deadline_include_wire_time_and_direction_delays(
     timers = []
     port = TimedPort(config)
     transport = ModbusRTUTransport(config, serial_factory=lambda _: port)
+    # Stamp both ends with the same high-resolution clock. On Windows 3.10
+    # monotonic() can round a 71.875 ms wire interval down to 62.5 ms.
+    transport._monotonic = time.perf_counter
     try:
         transport.open()
         route = transport.subscribe_route(ModbusRouteKey(1))
