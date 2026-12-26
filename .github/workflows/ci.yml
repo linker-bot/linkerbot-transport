@@ -188,13 +188,13 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-python-sdk
           path: .ci/hand
-          ref: ${{ inputs.hand_ref || inputs.dependency_ref || '684c223b34d1cd5fce1c2fa6b75647bf9fa6be31' }}
+          ref: ${{ inputs.hand_ref || inputs.dependency_ref || 'd8d1481d1b8a3d2513aeaa51cd88e82a7a0bbdc8' }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
-          ref: ${{ inputs.arm_ref || inputs.dependency_ref || '9bd8c8a41f0f818ae98ecf5989ec4b1b108d1f94' }}
+          ref: ${{ inputs.arm_ref || inputs.dependency_ref || '7b05f46fe8fd8b8a502fba595ec1c222be93bf43' }}
       - uses: actions/checkout@v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
