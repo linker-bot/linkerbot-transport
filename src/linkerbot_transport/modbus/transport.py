@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from .. import _native
 from .._managed import ManagedMessageTransport
 from .._native_tx import native_time
+from .._worker import WorkerThread
 from ..errors import TimeoutError, TransportError, ValidationError
 from ..rs485.serial import SerialConfig, SerialFactory, open_serial, positive_seconds
 from .codec import (
@@ -49,8 +50,11 @@ class _RTUDispatcher:
         self._bus: _native.RTUDispatcher | None = None
         # The thread hosts the blocking C++ receive loop; Python is only
         # re-entered for complete responses, errors and explicitly injected I/O.
-        self._thread = threading.Thread(
-            target=self._serve, name=f"modbus-rtu:{config.port}", daemon=True
+        self._thread = WorkerThread(
+            target=self._serve,
+            name=f"modbus-rtu:{config.port}",
+            daemon=True,
+            on_failure=on_bus_error,
         )
         try:
             self._port = factory(config)
@@ -119,12 +123,11 @@ class _RTUDispatcher:
                 self._thread.ident is not None
                 and self._thread is not threading.current_thread()
             ):
-                self._thread.join(
+                if not self._thread.wait_exited(
                     timeout=min(
                         threading.TIMEOUT_MAX, max(1.0, self._config.read_timeout_s * 2)
                     )
-                )
-                if self._thread.is_alive():
+                ):
                     raise TransportError("RTU receive worker did not stop")
 
     def _serve(self) -> None:
