@@ -7,19 +7,19 @@ runs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-transport-cpp
-        ref: e4f54b2ef21a4bf407f208d24c6b254cf7b6b964
+        ref: c2f54af6d1d522fdc91087126968d54afd175d63
         path: .ci/native/transport
         persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-hand-cpp-sdk
-        ref: ccfda01fca3aff62dd61bca30818ac970b6c0c77
+        ref: d0577b3ad061c3770c565345f9aba257b0b053e3
         path: .ci/native/hand
         persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: linker-bot/linkerbot-arm-cpp-sdk
-        ref: 88650feaa8c2da61a542442e689866a97e95f3a9
+        ref: 168b289500c2cf2b31c4fb49cbf6cd8d2e845670
         path: .ci/native/arm
         persist-credentials: false
 
