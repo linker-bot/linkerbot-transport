@@ -14,6 +14,9 @@ from tests.hand.api_v1.runtime.o30_classic_fake import ClassicO30Transport
 from integration.devices import CANPeer
 from linkerbot_transport.can import CANTransport
 
+# drive_bus is imported directly, outside the Arm suite's pytest fixtures.
+pytest_plugins = ("tests.hand.api_v1.runtime.conftest",)
+
 
 class Fingers:
     """Bridge the existing Hand protocol fixture to the shared CAN peer."""
@@ -32,6 +35,7 @@ class Fingers:
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.usefixtures("native_cycle_timer")
 def test_shared_pro_o6b(side):
     channel = f"joint-pro-{uuid4()}"
     start = [0.2, 0.3 if side == "left" else -0.3, 0.2, -0.3, 0.2, -0.2, 0.15]
