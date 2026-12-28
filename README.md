@@ -20,14 +20,21 @@ python -m pip install "linkerbot-arm[kinetix]"
 Pick the SDK you need. For Transport alone, install
 `"linkerbot-transport[all]"` or choose `[can]`, `[canfd]` or `[rs485]`.
 
-### Install matching 2.0.0 wheels
+The local 2.1.0 build includes O6B and H75 Pro support in the full wheel. Hand and Arm 2.1 require Transport >=2.1.0,<3. For an active seven-axis batch, the in-flight frame count includes all seven frames until the batch leaves cooldown.
+
+A7 Lite requires a matching Arm C++ checkout for per-axis MIT commands and feedback. The full wheel exposes the seven ranges through `arm_protocol.mit_axis_limits`.
+
+For H75 Pro PP control, drive profiles, alarm reset and drive zero calibration, build the wheel with the corresponding Arm C++ revision. Rebuild the wheel when updating Arm C++: early 2.1 builds applied a site-specific J2 offset; current builds default to zero on all seven axes.
+
+### Install matching 2.1.0 wheels
 
 To use local wheels, put the matching files in `./wheels` and install them
 in a clean virtual environment. Upgrade both SDKs together if they share an
-environment. Do not mix 1.x and 2.x.
+environment. Keep one candidate build per directory: version numbers alone
+cannot distinguish two local rebuilds. Do not mix 1.x and 2.x.
 
 ```bash
-python -m pip install --only-binary=linkerbot-transport --find-links ./wheels "linkerbot-hand==2.0.0" "linkerbot-arm[kinetix]==2.0.0" "linkerbot-transport==2.0.0"
+python -m pip install --only-binary=linkerbot-transport --find-links ./wheels "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
 python -m pip check
 ```
 
@@ -71,7 +78,8 @@ without the GIL. The matching Arm and Hand SDKs also run periodic CAN
 feedback, queued position trajectories and fixed hand transactions in
 native workers. Commands and polls use the same session and writer. A late
 poll skips missed ticks. The worker never fabricates new application targets.
-The extension collects completed sends in one pass per notification and returns
+The extension collects completed sends in batches. A single replacement or
+cancellation can be collected directly behind an unrelated FIFO backlog. It returns
 hand cycle replies without rebuilding per-frame route envelopes. Python publishes
 Futures and snapshots, supplies application targets, invokes user callbacks
 and handles follow-up requests that depend on Python-decoded sensor data.

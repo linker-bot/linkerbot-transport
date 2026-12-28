@@ -5,6 +5,12 @@ This guide describes the current `main` source. See
 
 ## Lifecycle
 
+An interrupted native notifier shutdown retains ownership until its exit
+event is observed. Retry `close()` once the callback returns. If an exception
+escapes a CAN or CAN FD dispatcher worker, the dispatcher faults, rejects
+further sends and reports the error before the thread exits. Ordinary
+subscriber exceptions still use the existing callback isolation.
+
 Classic CAN and CAN FD transports share an explicit lifecycle:
 
 ```python
@@ -35,6 +41,18 @@ resource can be released explicitly. Recovery creates a new connection
 generation, closes routes from the previous generation, and does not replay
 previous commands. Register routes again after recovery.
 
+When a native Hand replaces its borrowed session during recovery, the owning
+Transport closes the replacement explicitly, even if the application keeps
+the recovery exception and its traceback. A close timeout remains retryable.
+
+If native CAN notifier startup is interrupted, the old worker loses permission
+to publish events before the session is closed. It cannot deliver callbacks for
+a later connection, even if its thread starts late. For `TransmitArbiter`, a
+refused worker creation allows a fresh `open()` after the cause is resolved.
+If startup was interrupted and the outcome is uncertain, the arbiter keeps the
+worker and rejects reopening until cleanup signals exit. A `close()` timeout
+does not authorize a second transmitter.
+
 Concurrent lifecycle calls are serialized. A synchronous callback cannot reenter
 `open()`, `close()` or `recover()` while another lifecycle operation on that
 transport is in progress: it raises `DeviceNotReadyError` without replacing the
@@ -53,6 +71,9 @@ driver shutdown call without a timeout cannot be preempted by the SDK.
 Classic CAN queued-send worker startup failure also stops the dispatcher and
 requires a new dispatcher or transport recovery. The original startup interrupt
 propagates, and later sends cannot retry the same uncertain `Thread.start()`.
+Receipt cleanup and the bus error notification survive ordinary exceptions
+from application logging handlers. The native notifier also keeps publishing
+pending completions if reporting an earlier callback error fails.
 
 Use `SharedTransportPool` when several SDK devices share one physical channel.
 The first lease opens the transport and the final lease closes it. A transport
@@ -62,6 +83,12 @@ the same reference twice. Its `transport` property remains closed after the
 reference was released. A later matching `acquire()` can still recover the
 retained object; an old lease retry never closes a recovered active owner or a
 replacement entry.
+
+When using `transport.pool_key`, classic CAN, MiniCANFD, SocketCAN FD and
+python-can FD include the identity of an injected `dispatcher_factory`.
+To share the same adapter, reuse the same callable object and channel settings.
+Separate lambdas (even with identical code) and the built-in driver do not
+share a lease with that factory. Built-in channels still share by settings.
 
 If `acquire()` raises before returning a lease, call `pool.close_idle(key)` to
 retry cleanup for that key. It closes only a retained connection with zero active
@@ -150,6 +177,9 @@ arbitration, CRC, bit stuffing and inter-frame spacing, so they are not direct
 bus-utilization measurements.
 
 Closing, aborting, or recovering closes routes and wakes blocked receivers.
+Repeated `receive()` and `try_receive()` calls on a closed Python route raise
+the terminal error with its original traceback, without accumulating previous
+read attempts. Register a new route after recovery instead of polling the old one.
 Frames arriving from a previous callback generation are counted but are never
 delivered to the new generation. A delayed fault from an old dispatcher cannot
 abort routes opened by recovery, even if it passed the initial callback gate
@@ -168,7 +198,9 @@ such as `ValidationError`, are returned only to the affected caller. Raw backend
 retain their types and causes, and process interrupts propagate immediately.
 
 At the limit, the dispatcher rejects new sends, fails pending queued receipts,
-and reports the bus fault once after releasing the transmit lock. The transport
+and reports the bus fault once after releasing the transmit lock. An interrupt
+in a receipt callback cannot skip this notification or replace an exception
+that originally stopped the worker. The transport
 becomes `FAULTED` and aborts its receive routes. Recover explicitly and register
 routes again; failed commands are never replayed. The health snapshot's
 `consecutive_errors` tracks recent activity and may also reset on a successful
@@ -179,6 +211,20 @@ A late successful send still increases cumulative physical transmit counters,
 but cannot reset the replacement connection's error count or transmit timestamp.
 
 ## Send receipts
+
+The native notifier uses the device's terminal completion count to bound the
+number of direct results it looks for. An RX-only wakeup need not rescan an
+unchanged backlog. A single replacement or cancellation first checks the
+affected ticket. A miss falls back to the ordered scan. Results can arrive out of order. A late or duplicated
+cycle ticket, a concurrent completion or a failed conversion can require a full
+scan. No additional polling thread is involved. Once publication finishes, the
+idle worker drops references to the published receipts and closed routes.
+
+On a shared channel, select separate admission domains for the arm and hand
+when using the C++ round-robin scheduler. Leaving both domains empty groups them
+together even with rotation enabled. The built-in Python profiles assign the
+domains when they open the device. Scheduling switches at batch boundaries;
+an already claimed multi-frame write cannot be preempted.
 
 `transport.send()` returns a `SendReceipt`. Completion means that the physical
 backend accepted the frame, not that the device executed it:
@@ -211,7 +257,23 @@ failure reports `SendOutcome.FAILED` and raises a stable transport exception.
 Stopping a transport fails outstanding receipts. Control frames are not retried
 or replayed automatically.
 
-The low-level CAN FD queue commits the entire confirmed physical batch before
+The receipt records its outcome and timing before running done callbacks.
+Callbacks run without the receipt's transition lock, so other threads can
+inspect the metadata. Keep callbacks short: they still run synchronously
+on the publishing thread. If publication is interrupted, `close()` retries a
+pending superseded result without replaying the send.
+
+Low-level queued classic and FD sends record claim time/order after transmit
+admission and before physical I/O, including failed attempts and every frame
+in a batch.
+
+Native CAN batches snapshot each frame before advancing the input iterator.
+Empty batches and batches over 32 frames are rejected before admission.
+
+Stopping a low-level classic CAN or CAN FD dispatcher fails unclaimed
+work immediately. Claimed writes can complete during the bounded drain.
+An unconfirmed write that outlasts that drain can still have physical effects.
+The queue commits the entire confirmed physical batch before
 publishing its first completion callback. A callback that stops the dispatcher
 cannot turn another successful frame in that batch into a failed receipt.
 An interrupted publication retains its result and cleanup owner. This does not
@@ -228,6 +290,12 @@ that cleanup remains pending. Cleanup callbacks cannot replace an original
 process interrupt or leave the rest of the detached receipts without an owner.
 
 ## TransmitArbiter
+
+The arbiter snapshots each mutable python-can `Message` when submitted or
+replaced, including each item as a batch iterator yields it. A caller may
+reuse the frame after submission. SDK CAN FD values are immutable. For
+custom payloads the caller must keep the submitted value unchanged until
+the receipt is terminal.
 
 Use `TransmitArbiter` as the single writer when multiple devices or command
 families share a transport. Continuous commands use one latest slot per
@@ -380,13 +448,3 @@ Use `0x0C` for FD with BRS when the device supports it. `None` inherits the
 backend mode and keeps BRS disabled for SocketCAN. `dlc` is the protocol encoding
 `0..15`; conversion to data-field length and zero padding happen at the backend
 boundary. Classic frames carry at most eight data bytes.
-
-Worker shutdown uses an explicit exit handoff after target cleanup, rather than
-`Thread.is_alive()` or an interrupted `join()` result. An arbiter whose start
-is interrupted keeps its worker reference and rejects reopening until that
-worker has exited; a close timeout retains that responsibility. An uncertain
-start with no observed exit remains unresolved, rather than authorizing a
-second transmitter. Superseded latest receipts retain their recorded outcome
-if publication is interrupted, and `close()` retries publication. Low-level
-queued classic and FD sends record claim time/order after transmit admission
-and before physical I/O, including failed attempts and every frame in a batch.

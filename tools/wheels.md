@@ -1,8 +1,8 @@
-# Building the 2.0.0 Transport wheel
+# Building the 2.1.0 Transport wheel
 
-The published source distribution includes the Transport, Hand and Arm C++
+The full source distribution includes the Transport, Hand and Arm C++
 inputs under `native/`. To build a wheel directly from that archive, run
-`python -m pip wheel --no-deps --wheel-dir wheelhouse linkerbot_transport-2.0.0.tar.gz`.
+`python -m pip wheel --no-deps --wheel-dir wheelhouse linkerbot_transport-2.1.0.tar.gz`.
 No sibling repositories or SDK path variables are needed.
 
 For development, use the [source checkout layout](../docs/source-install.md) with matching
@@ -14,10 +14,23 @@ build requirements.
 
 ```bash
 python -m pip wheel --no-deps --wheel-dir wheelhouse .
-python -m pip install --find-links wheelhouse "linkerbot-transport[all]==2.0.0"
+python -m pip install --find-links wheelhouse "linkerbot-transport[all]==2.1.0"
 python -I tools/check_installed.py
 python -m pip check
 ```
+
+Keep each candidate build in its own wheel directory, identified by its source
+revisions or checksums. Two local builds can share a version even when their
+native methods differ. The installed checks exercise the ticket collector
+signature and verify replacement session cleanup, deadline-aware Hand shutdown
+and generation-aware CAN configuration. Require `hand_operation_generation`
+for discrete operations and `arm_pro_control_revision >= 2` for H75 Pro stop
+guards and pending status. A successful import or `pip check`
+alone cannot verify these. For A7 Lite, configure against Arm C++ with
+`LINKERBOT_ARM_HAS_A7_LITE_AXIS_CODEC`. The full-wheel check exercises MIT
+encoding and feedback on both arms, including rejection of Type 2 version
+replies. It also requires the H75 Pro PP, profile, fault reset and drive-zero
+methods. Older 2.1.0 development wheels can lack these capabilities.
 
 Run these commands in a clean environment. Verify the full wheel before
 installing it alongside Hand and Arm. The partial build option is for
