@@ -267,6 +267,7 @@ namespace {
         py::register_local_exception<linkerbot::hand::UnsupportedOperationError>(m, "HOPUnsupported", PyExc_RuntimeError);
         py::class_<hop::IdentityReader>(m, "HOPIdentity")
             .def(py::init<std::string>())
+            .def_property_readonly("product_code", &hop::IdentityReader::product_code)
             .def("stage", [](const hop::IdentityReader &reader) {
                 const auto f = reader.request();
                 return py::make_tuple(f.name, f.si, f.length, reader.last());
