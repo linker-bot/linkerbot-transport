@@ -2,19 +2,24 @@
 
 ## [Unreleased]
 
-- Check the paired Arm C++ codec at build time and verify per-axis A7 Lite commands and feedback on installed wheels.
-- Expose H75 Pro PP enable, drive profiles, fault reset and drive zero calibration through the existing native ArmDevice.
-- Snapshot each yielded native CAN frame and collect single replacements or cancellations without scanning unrelated FIFO traffic.
-- Drain claimed classic CAN and CAN FD writes on stop. Publish confirmed batches outside I/O locks and release idle callback references.
-- Fault RTU routes on worker interruption. Expose generation-checked Hand operations and H75 Pro stop status in the full wheel.
-- Preserve CAN and CAN FD fault notifications when receipt cleanup is interrupted or logging fails. Release idle notifier references and limit incremental completion scans.
-- Close the active native Hand session after recovery even when an exception traceback retains the runtime.
-- Bind Hand configuration writes to a verified connection generation and check native wheel compatibility before use.
-- Keep mutable CAN frames stable after admission, fault on unexpected dispatcher exit and wait for actual notifier cleanup before reopening.
-- Skip unchanged native receipt scans and cached Hand snapshots. Include serial lock contention in raw read and write deadlines.
-- Share the updated Hand and Arm native bindings. Count in-flight frames per device, including direct C++ submissions.
-- Isolate injected CAN factories, recover from failed thread startup, notify receipt callbacks outside transition locks and bound traceback growth on closed routes.
-- Recheck deadlines and cancellation before injected serial writes. Verify shared H75 Pro/O6B operation on virtual CAN.
+## [2.1.0] - 2026-12-28
+
+### Added
+- Include O6B on classic CAN and CAN FD, A30 product variants and H75 Pro in the full native wheel. A7 Lite now uses per-axis command limits and feedback decoding.
+- Expose H75 Pro PP enable, profile settings, alarm reset, drive zero calibration and stop status. Recheck drive state that expires while another register is being read.
+
+### Changed
+- Bind Hand operations and configuration writes to the connection that accepted them. Reject incompatible native builds before opening a device.
+- Share the same channel across Arm and Hand. Account for all in-flight frames, including C++ submissions, and avoid rescanning unchanged receipts and snapshots.
+- Include time spent waiting for the serial lock in the I/O deadline. Check cancellation and remaining time again before writing.
+
+### Fixed
+- Snapshot mutable CAN frames on admission, drain claimed writes on shutdown and preserve confirmed results across worker and callback failures.
+- Deliver callbacks outside I/O locks and release idle references. Close replacement sessions during recovery even if an exception traceback retains the previous runtime.
+- Report interrupted serial workers and clean up failed dispatcher startup before reopening a route.
+
+### Migration
+- Install the full 2.1 wheel alongside Hand or Arm 2.1. Existing Python imports and installation extras are unchanged. Select H75 Pro explicitly; automatic identification still returns H75.
 
 ## [2.0.0] - 2026-12-26
 

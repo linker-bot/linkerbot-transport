@@ -4,7 +4,7 @@
 device SDKs. It provides classic CAN, CAN FD, exact receive routing, observable
 send results, shared connection leases, and bounded transmit scheduling.
 
-[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/main/README_zh.md)
+[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/2.1.0/README_zh.md)
 
 ## Install
 
@@ -20,21 +20,21 @@ python -m pip install "linkerbot-arm[kinetix]"
 Pick the SDK you need. For Transport alone, install
 `"linkerbot-transport[all]"` or choose `[can]`, `[canfd]` or `[rs485]`.
 
-The local 2.1.0 build includes O6B and H75 Pro support in the full wheel. Hand and Arm 2.1 require Transport >=2.1.0,<3. For an active seven-axis batch, the in-flight frame count includes all seven frames until the batch leaves cooldown.
+The full 2.1.0 wheel includes O6B, H75 Pro and per-axis A7 Lite MIT
+commands and feedback. H75 Pro supports PP profiles, fault reset and drive
+zero calibration. All seven axes default to zero offsets. Choose H75 Pro
+explicitly; discovery cannot distinguish it from H75.
 
-A7 Lite requires a matching Arm C++ checkout for per-axis MIT commands and feedback. The full wheel exposes the seven ranges through `arm_protocol.mit_axis_limits`.
-
-For H75 Pro PP control, drive profiles, alarm reset and drive zero calibration, build the wheel with the corresponding Arm C++ revision. Rebuild the wheel when updating Arm C++: early 2.1 builds applied a site-specific J2 offset; current builds default to zero on all seven axes.
+Use `arm_protocol.mit_axis_limits` for A7 Lite's seven ranges. Transport
+counts all seven frames of an active batch as in flight through cooldown.
 
 ### Install matching 2.1.0 wheels
 
-To use local wheels, put the matching files in `./wheels` and install them
-in a clean virtual environment. Upgrade both SDKs together if they share an
-environment. Keep one candidate build per directory: version numbers alone
-cannot distinguish two local rebuilds. Do not mix 1.x and 2.x.
+Hand and Arm 2.1 require Transport `>=2.1.0,<3`. Upgrade them together if
+they share a Python environment. Do not mix 1.x and 2.x.
 
 ```bash
-python -m pip install --only-binary=linkerbot-transport --find-links ./wheels "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
+python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
 python -m pip check
 ```
 

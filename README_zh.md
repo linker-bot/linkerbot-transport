@@ -3,7 +3,7 @@
 `linkerbot-transport` 是 Linkerbot 设备 SDK 共用的物理通信层，提供经典 CAN、
 CAN FD、精确接收路由、可观测发送回执、共享连接租约和有界发送调度。
 
-[English](https://github.com/linker-bot/linkerbot-transport/blob/main/README.md)
+[English](https://github.com/linker-bot/linkerbot-transport/blob/2.1.0/README.md)
 
 ## 安装
 
@@ -16,19 +16,18 @@ python -m pip install "linkerbot-arm[kinetix]"
 
 只使用通信层时，安装 `"linkerbot-transport[all]"`，或按需选择 `[can]`、`[canfd]`、`[rs485]`。
 
-本地 2.1.0 完整 wheel 包含 O6B 和 H75 Pro 支持。Hand 和 Arm 2.1 需要 Transport >=2.1.0,<3。七轴发送批次在冷却结束前均计为在途 7 帧。
+2.1.0 完整 wheel 包含 O6B、H75 Pro 和 A7 Lite 的逐轴 MIT 指令与反馈。
+H75 Pro 支持 PP 速度曲线、清错和驱动标零，七轴软件零偏默认均为 0。
+自动发现无法区分 H75 和 H75 Pro，使用 Pro 时请显式指定型号。
 
-A7 Lite 的 MIT 指令与反馈按轴编解码。构建时使用配套的 Arm C++，完整 wheel 通过 `arm_protocol.mit_axis_limits` 提供七轴量程。
-
-H75 Pro 的 PP 使能、驱动速度曲线、清错与驱动标零需要配套的 Arm C++。更新 Arm C++ 后请重建完整 wheel：早期 2.1 构建在 J2 使用现场偏移，当前版本七轴默认零偏均为 0。
+可通过 `arm_protocol.mit_axis_limits` 获取 A7 Lite 七轴量程。七轴批次在冷却结束前均计为 7 帧在途。
 
 ### 安装配套的 2.1.0 wheel
 
-将配套的 wheel 放入 `./wheels`，在新建的虚拟环境中安装。臂手同装时请同时升级，避免混用 1.x 和 2.x。
-每个目录只保留同一轮构建的配套文件；相同版本号不能区分不同批次的本地候选包。
+Hand 和 Arm 2.1 需要 Transport `>=2.1.0,<3`。在同一个 Python 环境使用时请一起升级，避免混用 1.x 和 2.x。
 
 ```bash
-python -m pip install --only-binary=linkerbot-transport --find-links ./wheels "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
+python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
 python -m pip check
 ```
 
