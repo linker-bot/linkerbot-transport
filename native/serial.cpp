@@ -45,7 +45,7 @@ namespace {
     class SerialPort {
         std::unique_ptr<ser::ByteStream> stream_;
         double read_timeout_, write_timeout_;
-        std::mutex rx_, tx_;
+        std::timed_mutex rx_, tx_;
         std::string staged_;
 
         std::string read_chunk(size_t count, Deadline until) {
@@ -61,14 +61,16 @@ namespace {
               write_timeout_(write_timeout) {}
 
         size_t waiting() {
-            std::lock_guard<std::mutex> lock(rx_);
+            // A concurrent reader owns the next bytes, not this probe.
+            std::unique_lock lock(rx_, std::try_to_lock);
+            if (!lock.owns_lock())
+                return 0;
             if (staged_.empty())
                 staged_ = read_chunk(4096, Clock::now() + 1ms);
             return staged_.size();
         }
 
         std::string read(size_t count, Deadline until) {
-            std::lock_guard<std::mutex> lock(rx_);
             if (staged_.empty())
                 return read_chunk(count, until);
             auto data = staged_.substr(0, count);
@@ -81,7 +83,9 @@ namespace {
             {
                 py::gil_scoped_release release;
                 const auto until = after(read_timeout_);
-                while (data.size() < count) {
+                std::unique_lock lock(rx_, std::defer_lock);
+                const bool acquired = lock.try_lock_until(until);
+                while (acquired && data.size() < count) {
                     auto chunk = read(count - data.size(), until);
                     if (chunk.empty())
                         break;
@@ -92,8 +96,10 @@ namespace {
         }
 
         size_t write(const std::string &data) {
-            std::lock_guard<std::mutex> lock(tx_);
             const auto until = after(write_timeout_);
+            std::unique_lock lock(tx_, std::defer_lock);
+            if (!lock.try_lock_until(until) || Clock::now() >= until)
+                throw ser::TimeoutError("serial write timed out waiting for another writer");
             size_t written = 0;
             while (written < data.size()) {
                 const auto n =
@@ -107,7 +113,7 @@ namespace {
         }
 
         void reset() {
-            std::lock_guard<std::mutex> lock(rx_);
+            std::lock_guard lock(rx_);
             staged_.clear();
             // Do not allow continuous traffic to pin the admission lock.
             const auto until = Clock::now() + 10ms;
@@ -121,7 +127,7 @@ namespace {
         }
         void close() {
             stream_->close();
-            std::lock_guard<std::mutex> lock(rx_);
+            std::lock_guard lock(rx_);
             staged_.clear();
         }
     };
@@ -176,17 +182,24 @@ namespace {
             return 0;
         }
 
-        size_t write_some(const uint8_t *src, size_t count, Deadline,
+        size_t write_some(const uint8_t *src, size_t count, Deadline until,
                           ser::CancellationToken token) override {
-            token.throw_if_cancelled();
+            auto check_admission = [&] {
+                token.throw_if_cancelled();
+                if (cancelled_)
+                    throw ser::ClosedError("RTU connection stopped");
+                if (Clock::now() >= until)
+                    throw mb::AdmissionTimeout("RTU transaction expired before transmission");
+            };
             py::gil_scoped_acquire acquire;
-            if (cancelled_)
-                throw ser::ClosedError("RTU connection stopped");
+            check_admission();
             port_.attr("reset_input_buffer")();
-            if (cancelled_)
-                throw ser::ClosedError("RTU connection stopped");
             const auto data = py::bytes(reinterpret_cast<const char *>(src), count);
-            auto written = port_.attr("write")(data).cast<size_t>();
+            py::object write = port_.attr("write");
+            // Both the GIL and adapter callbacks can consume the remaining
+            // budget. Only report admission timeout before attempting I/O.
+            check_admission();
+            auto written = write(data).cast<size_t>();
             if (written != count)
                 throw ser::IOError("short serial write: " + std::to_string(written) + " of " +
                                    std::to_string(count) + " bytes");

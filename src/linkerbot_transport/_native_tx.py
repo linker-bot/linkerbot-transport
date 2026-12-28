@@ -20,8 +20,16 @@ from .errors import (
 from .receipts import BatchSendReceipt, SendOutcome, SendResult
 from .transmit import SendOptions, SendPolicy, TransmitHealth
 
-if not hasattr(_native.Ticket, "completed_results"):
-    raise ImportError("rebuild linkerbot-transport with the matching native extension")
+try:
+    # Check the actual binding signature before starting any notifier. An
+    # editable checkout can still have a previous build of the same version.
+    _native.Ticket.completed_results({}, 1)
+    _native.Device.completion_revision
+    _native.Profile.close_device
+except (AttributeError, TypeError) as error:
+    raise ImportError(
+        "rebuild linkerbot-transport with the matching native extension"
+    ) from error
 
 # steady_clock and time.monotonic need not use the same epoch.
 _OFFSET = time.monotonic() - _native.now()
@@ -129,6 +137,9 @@ class NativeEndpoint:
     def __init__(self, device):
         self.device = device
         self._pending = {}
+        self._scanned_revision = None
+        self._ready_hint = None
+        self._observing = False
         self._endpoint = None
         self._families = {}
         self._accepted = self._dispatched = self._superseded = self._failed = 0
@@ -138,7 +149,7 @@ class NativeEndpoint:
         return self.submit_fifo_batch((message,), **options)
 
     def submit_fifo_batch(self, messages, **options):
-        return self.submit(tuple(islice(messages, 33)), **options)
+        return self.submit(messages, **options)
 
     def submit_latest(self, message, *, command_family, **options):
         if command_family is None:
@@ -167,14 +178,17 @@ class NativeEndpoint:
     ):
         policy = SendPolicy.FIFO if latest_family is None else SendPolicy.LATEST
         SendOptions(endpoint_id, policy, latest_family, priority, deadline_at_s)
-        if not messages or len(messages) > 32:
-            raise ValidationError("expected 1 to 32 messages per CAN batch")
+        # A producer can reuse one mutable Message. Encode while consuming
+        # each item, before advancing it; reject overflow before admission.
+        batch = islice(messages, 33)
         if self.device._fd:
             from .canfd._native import encode
 
-            frames = [encode(msg, self.device._key) for msg in messages]
+            frames = [encode(msg, self.device._key) for msg in batch]
         else:
-            frames = [_frame(msg) for msg in messages]
+            frames = [_frame(msg) for msg in batch]
+        if not frames or len(frames) > 32:
+            raise ValidationError("expected 1 to 32 messages per CAN batch")
         gap = microseconds(request_interval_s)
         age = None if max_pending_age_s is None else microseconds(max_pending_age_s)
         receipt = _Receipt(len(frames), family=latest_family)
@@ -191,10 +205,10 @@ class NativeEndpoint:
             # Intern live families by Python equality, including tuple and enum keys.
             family = ""
             if latest_family is not None:
-                family, live = self._families.get(
-                    latest_family, (str(self._accepted + 1), 0)
+                family, live, latest = self._families.get(
+                    latest_family, (str(self._accepted + 1), 0, None)
                 )
-                self._families[latest_family] = family, live + 1
+                self._families[latest_family] = family, live + 1, latest
             self._pending[receipt] = receipt.ticket
             try:
                 # Arm motion must consume any new fault feedback and enqueue
@@ -219,6 +233,9 @@ class NativeEndpoint:
             if not accepted:
                 self._remove(receipt)
                 return None
+            if latest_family is not None:
+                self._ready_hint = latest
+                self._families[latest_family] = family, live + 1, receipt
             self._accepted += 1
             return receipt
 
@@ -230,6 +247,10 @@ class NativeEndpoint:
             if self.device._stopped:
                 raise ClosedError("native completion worker has stopped")
             self._pending[receipt] = ticket
+            # Observers may duplicate one native ticket. Only apply the
+            # one-completion-per-future bound to direct submissions.
+            self._observing = True
+            self._scanned_revision = None
             self._accepted += 1
             # A fast backend can complete before we register the ticket.
             session.signal().notify()
@@ -237,19 +258,58 @@ class NativeEndpoint:
 
     def _remove(self, receipt):
         del self._pending[receipt]
+        if self._ready_hint is receipt:
+            self._ready_hint = None
+        if not self._pending:
+            self._observing = False
         key = receipt._family
         if key is not None:
             receipt._family = None
-            family, live = self._families[key]
+            family, live, latest = self._families[key]
             if live == 1:
                 del self._families[key]
             else:
-                self._families[key] = family, live - 1
+                self._families[key] = (
+                    family,
+                    live - 1,
+                    None if receipt is latest else latest,
+                )
 
     def collect(self):
         # Retain each future until publication. A concurrent drain must still
         # observe receipts waiting behind another Python callback.
-        return _native.Ticket.completed_results(self._pending) if self._pending else ()
+        if not self._pending:
+            return ()
+        if len(self._pending) == 1:
+            # For one ticket a direct check costs less than a second binding
+            # call to check the completion revision first.
+            return _native.Ticket.completed_results(self._pending)
+        # Every direct ticket contributes one terminal revision. Other native
+        # work can increase the bound, never reduce it. Keep dict order even
+        # when a later ticket was superseded before the queue head completed.
+        session = self.device._session
+        if session is None:
+            return _native.Ticket.completed_results(self._pending)
+        revision = session.completion_revision()
+        previous = self._scanned_revision
+        if revision == previous:
+            return ()
+        limit = 0 if self._observing or previous is None else revision - previous
+        # A single replacement or cancellation can sit behind thousands of
+        # pending FIFO tickets. The native revision is still authoritative:
+        # never skip the ordered scan on a miss, duplicate or larger delta.
+        ready = ()
+        if limit == 1 and self._ready_hint is not None:
+            hint = self._ready_hint
+            ready = _native.Ticket.completed_results({hint: hint.ticket}, 1)
+        if not ready:
+            ready = _native.Ticket.completed_results(self._pending, limit)
+        # A completion racing this scan can displace an older result within
+        # the limit. Its notification triggers a fresh unbounded scan.
+        self._scanned_revision = (
+            revision if not ready or session.completion_revision() == revision else None
+        )
+        return ready
 
     def finish(self, receipt, outcome):
         self._dispatched += outcome == "dispatched"
@@ -274,6 +334,8 @@ class NativeEndpoint:
             count = self.device._require_open().cancel_pending(
                 [r.ticket for r in selected]
             )
+            if count == 1 and len(selected) == 1:
+                self._ready_hint = selected[0]
             for receipt in selected:
                 if receipt.cancel_error is None:
                     receipt.cancel_error = error
@@ -287,22 +349,17 @@ class NativeEndpoint:
         with self.device._lock:
             if self.device._session is None and self.device._closed_health is not None:
                 generation = self.device._closed_health.generation
-                active, fifo, latest, busy, oldest = False, 0, 0, False, None
+                active, fifo, latest, in_flight, oldest = False, 0, 0, 0, None
             else:
-                active, _, generation, _, fifo, latest, busy, oldest, _ = (
+                active, _, generation, _, fifo, latest, in_flight, oldest, _ = (
                     self.device._require_open().health()
                 )
-            in_flight = sum(
-                r.frame_count
-                for r in self._pending
-                if busy and r.claimed_order is not None and not r.ticket.completed()
-            )
             return TransmitHealth(
                 running=active and self.device._accepting,
                 generation=generation,
                 pending_latest=latest,
                 pending_fifo=fifo,
-                in_flight=bool(busy),
+                in_flight=bool(in_flight),
                 accepted=self._accepted,
                 dispatched=self._dispatched,
                 superseded=self._superseded,

@@ -11,6 +11,7 @@ from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from itertools import islice
+from types import TracebackType
 from typing import Generic, TypeVar
 
 from ._event_order import next_event_order
@@ -128,6 +129,7 @@ class _OfferResult(Enum):
 class _RouteTerminal:
     error: BaseException
     dropped: int
+    traceback: TracebackType | None
 
 
 class _RouteState(Generic[MessageT, RouteKeyT]):
@@ -190,7 +192,7 @@ class _RouteState(Generic[MessageT, RouteKeyT]):
                     raise TimeoutError("no routed message received before timeout")
                 self._condition.wait(remaining)
             if self._terminal is not None:
-                raise self._terminal.error
+                raise self._terminal.error.with_traceback(self._terminal.traceback)
             message = self._items.popleft()
             self._on_dequeue()
             return message
@@ -198,7 +200,7 @@ class _RouteState(Generic[MessageT, RouteKeyT]):
     def try_receive(self) -> RoutedMessage[MessageT, RouteKeyT] | None:
         with self._condition:
             if self._terminal is not None:
-                raise self._terminal.error
+                raise self._terminal.error.with_traceback(self._terminal.traceback)
             if not self._items:
                 return None
             message = self._items.popleft()
@@ -211,7 +213,11 @@ class _RouteState(Generic[MessageT, RouteKeyT]):
                 # One assignment commits the reason and drop count together.
                 # Retries still clear storage and wake condition waiters if an
                 # interrupt arrived immediately after that assignment.
-                self._terminal = _RouteTerminal(error, len(self._items))
+                # Preserve the failure identity and its original traceback,
+                # not frames from previous reads of this or another route.
+                self._terminal = _RouteTerminal(
+                    error, len(self._items), error.__traceback__
+                )
             self._items.clear()
             self._condition.notify_all()
 

@@ -139,6 +139,36 @@ def test_fragmented_coalesced_noise_and_crc_corruption(use_request) -> None:
     assert framer.feed(response, request=request) == (response,)
 
 
+def test_rtu_worker_interrupt_faults_transport_before_another_send(monkeypatch):
+    port = SerialStub(SerialConfig("fake-rtu"))
+    transport = ModbusRTUTransport("fake-rtu", serial_factory=lambda _: port)
+    escaped = []
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: escaped.append(args.exc_value)
+    )
+    abort = SystemExit("notifier exited")
+
+    def interrupt():
+        raise abort
+
+    transport.open()
+    try:
+        worker = transport._dispatcher._thread
+        route = transport.subscribe_route(ModbusRouteKey(1), on_available=interrupt)
+        request = ModbusRequest(1, 4, 0)
+        transport.send(request).result(timeout=1)
+        port.inject(frame(bytes.fromhex("01 04 02 00 7B")))
+        assert worker.wait_exited(1)
+        assert escaped == [abort]
+        assert transport.get_health().state is TransportState.FAULTED
+        assert not route.get_health().active
+        with pytest.raises(DeviceNotReadyError):
+            transport.send(request).result(timeout=1)
+        assert len(port.written) == 1
+    finally:
+        transport.close()
+
+
 def test_response_checks_length_echo_slave_and_exceptions() -> None:
     request = ModbusRequest(1, 4, 200, 2)
     assert decode_response(request, frame(b"\x02\x04\x04\x00\x01\x00\x02")) is None
@@ -361,6 +391,37 @@ def test_failed_open_can_be_closed_and_retried() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native serial PTYs")
+def test_raw_serial_concurrent_writers_share_each_calls_timeout_budget():
+    import pty
+    import select
+    from concurrent.futures import ThreadPoolExecutor
+
+    master, slave = pty.openpty()
+    budget = 0.25
+    port = open_serial(SerialConfig(os.ttyname(slave), write_timeout_s=budget))
+
+    def write():
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            port.write(bytes(65536))
+        return time.monotonic() - start
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(write)
+            # A readable master proves the first writer entered the driver.
+            # Leave it unread to keep the write blocked until its deadline.
+            assert select.select([master], [], [], 1)[0]
+            second = pool.submit(write)
+            assert first.result(timeout=2) < budget * 1.6
+            assert second.result(timeout=2) < budget * 1.6
+    finally:
+        port.close()
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux native serial PTYs")
 def test_native_backend_exchanges_rtu_frames_over_a_pseudo_terminal() -> None:
     import pty
     import select
@@ -504,6 +565,76 @@ def test_native_receiver_discards_unrelated_data_and_reports_exception() -> None
             route.receive(timeout_s=0)
     finally:
         transport.close()
+
+
+@pytest.mark.parametrize("transaction_deadline", [False, True])
+def test_injected_reset_can_exhaust_budget_before_write(transaction_deadline):
+    config = SerialConfig(
+        "slow-reset", write_timeout_s=1 if transaction_deadline else 0.05
+    )
+    port = SerialStub(config)
+    transport = ModbusRTUTransport(
+        config, serial_factory=lambda _: port, late_response_guard_s=0.005
+    )
+    reset_started = threading.Event()
+
+    def slow_reset():
+        reset_started.set()
+        time.sleep(0.1)
+
+    transport.open()
+    try:
+        port.reset_input_buffer = slow_reset
+        request = ModbusRequest(
+            1,
+            6,
+            1,
+            values=(7,),
+            _deadline_s=time.monotonic() + 0.05 if transaction_deadline else None,
+        )
+        with pytest.raises(_native.RTUAdmissionTimeout):
+            transport.send(request).result()
+        assert reset_started.is_set()
+        assert not port.written
+        assert transport.get_health().state is TransportState.OPEN
+        # No uncertain write, so the same connection must remain usable.
+        del port.reset_input_buffer
+        transport.send(ModbusRequest(1, 4, 0)).result()
+        assert len(port.written) == 1
+    finally:
+        transport.close()
+
+
+def test_close_during_injected_reset_cancels_before_write():
+    port = SerialStub(SerialConfig("cancel-reset"))
+    transport = ModbusRTUTransport(
+        port.config, serial_factory=lambda _: port, late_response_guard_s=0.005
+    )
+    entered, release = threading.Event(), threading.Event()
+    receipts = []
+
+    def blocked_reset():
+        entered.set()
+        assert release.wait(2)
+
+    port.reset_input_buffer = blocked_reset
+    transport.open()
+    sender = threading.Thread(
+        target=lambda: receipts.append(
+            transport.send(ModbusRequest(1, 6, 1, values=(7,)))
+        )
+    )
+    sender.start()
+    try:
+        assert entered.wait(1)
+        transport.close()
+    finally:
+        release.set()
+        sender.join(1)
+        transport.close()
+    assert not sender.is_alive() and not port.written
+    with pytest.raises(ClosedError):
+        receipts[0].result(timeout=1)
 
 
 def test_reset_input_failure_faults_the_connection_and_closes_cleanly() -> None:

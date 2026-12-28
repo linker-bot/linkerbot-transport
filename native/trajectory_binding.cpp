@@ -13,6 +13,17 @@
 namespace py = pybind11;
 using namespace linkerbot::arm::planning;
 
+#ifdef LINKERBOT_ARM_HAS_KINEMATICS
+py::dict arm_line_summary(size_t count, double requested_velocity, const Profiles &measured,
+                          double scale, double duration, double velocity, double angular_velocity) {
+    return py::dict(py::arg("time_scale") = scale, py::arg("duration_s") = duration,
+                    py::arg("waypoints") = count, py::arg("requested_velocity") = requested_velocity,
+                    py::arg("planned_velocity") = velocity, py::arg("planned_angular_velocity") = angular_velocity,
+                    py::arg("peak_joint_velocity") = measured[0], py::arg("peak_joint_acceleration") = measured[1],
+                    py::arg("peak_joint_deceleration") = measured[2]);
+}
+#endif
+
 // Built-in plans poll the native flag without the GIL. Custom cancellable
 // homes may still supply a Python callable backed by a user-owned Event.
 std::function<bool()> arm_cancel_check(const py::object &source) {
@@ -160,16 +171,8 @@ void bind_trajectory(py::module_ &m) {
         }
         if (!plan)
             return py::make_tuple(py::list(), py::none());
-        py::dict summary;
-        summary["time_scale"] = plan->scale;
-        summary["duration_s"] = plan->duration;
-        summary["waypoints"] = plan->points.size();
-        summary["requested_velocity"] = rates[0];
-        summary["planned_velocity"] = plan->velocity;
-        summary["planned_angular_velocity"] = plan->angular_velocity;
-        summary["peak_joint_velocity"] = plan->measured[0];
-        summary["peak_joint_acceleration"] = plan->measured[1];
-        summary["peak_joint_deceleration"] = plan->measured[2];
+        auto summary = arm_line_summary(plan->points.size(), rates[0], plan->measured, plan->scale,
+                                        plan->duration, plan->velocity, plan->angular_velocity);
         if (native)
             return py::make_tuple(std::move(*plan), summary);
         return py::make_tuple(plan->points, summary);

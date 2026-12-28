@@ -252,54 +252,40 @@ namespace {
     }
 #undef READS
 
-    std::vector<int32_t> angles(const std::vector<double> &values) {
-        std::vector<int32_t> result;
-        for (double x : values) {
-            if (!std::isfinite(x) || x != std::trunc(x) || x < INT32_MIN || x > INT32_MAX)
-                throw hand::ValidationError("angle codes must be integers");
-            result.push_back(static_cast<int32_t>(x));
-        }
-        return result;
+    constexpr const char *command_names[] = {
+        "angles", "speeds", "accelerations", "current_limits", "position_kp", "position_kd",
+        "torque_kd", "torques_limits", "torques", "motion_times", "stall_detection_times",
+        "stall_thresholds", "stall_hold_currents", "limit_compensations", "voltage_limits",
+        "temperature_limits", "stall_hold_torques"};
+
+    hand::CommandHandle submit(Device &d, const std::string &name, const std::vector<double> &values,
+                               std::optional<uint64_t> generation) {
+        const bool force = name == "force_set_angles";
+        const auto it = std::find(std::begin(command_names), std::end(command_names), force ? "angles" : name);
+        if (it == std::end(command_names))
+            throw hand::UnsupportedOperationError("unknown command semantic " + name);
+        return d.submit_if_current(generation ? *generation : d.verified_generation(),
+                                   static_cast<hand::CommandSemantic>(it - std::begin(command_names)), values, force);
     }
 
-    hand::CommandHandle submit(Device &d, const std::string &name, const std::vector<double> &values) {
-        if (name == "angles")
-            return d.set_angles(angles(values));
-#define SET(key, setter) if (name == #key) return d.setter(values);
-        SET(speeds, set_speeds)
-        SET(accelerations, set_accelerations)
-        SET(current_limits, set_current_limits)
-        SET(position_kp, set_position_kp)
-        SET(position_kd, set_position_kd)
-        SET(torque_kd, set_torque_kd)
-        SET(torques_limits, set_torque_limits)
-        SET(motion_times, set_motion_times)
-        SET(torques, set_torques)
-        SET(stall_detection_times, set_stall_detection_times)
-        SET(stall_thresholds, set_stall_thresholds)
-        SET(stall_hold_currents, set_stall_hold_currents)
-        SET(stall_hold_torques, set_stall_hold_torques)
-        SET(limit_compensations, set_limit_compensations)
-        SET(voltage_limits, set_voltage_limits)
-        SET(temperature_limits, set_temperature_limits)
-#undef SET
-        throw hand::UnsupportedOperationError("unknown command semantic " + name);
-    }
-
-    hand::CommandHandle operate(Device &d, const std::string &name, const std::vector<double> &values) {
+    hand::CommandHandle operate(Device &d, const std::string &name, const std::vector<double> &values,
+                                std::optional<uint64_t> generation) {
         if (name == "force_set_angles")
-            return d.force_set_angles(angles(values));
+            return submit(d, name, values, generation);
+        hand::DeviceOperation operation;
         if (name == "save_parameters")
-            return d.save_parameters();
-        if (name == "clear_faults")
-            return d.submit_operation(hand::DeviceOperation::kClearFaults);
-        if (name == "enable")
-            return d.submit_operation(hand::DeviceOperation::kEnable);
-        if (name == "disable")
-            return d.submit_operation(hand::DeviceOperation::kDisable);
-        if (name == "calibrate")
-            return d.calibrate();
-        throw hand::UnsupportedOperationError("unknown operation " + name);
+            operation = hand::DeviceOperation::kSaveParameters;
+        else if (name == "clear_faults")
+            operation = hand::DeviceOperation::kClearFaults;
+        else if (name == "enable")
+            operation = hand::DeviceOperation::kEnable;
+        else if (name == "disable")
+            operation = hand::DeviceOperation::kDisable;
+        else if (name == "calibrate")
+            operation = hand::DeviceOperation::kCalibrate;
+        else
+            throw hand::UnsupportedOperationError("unknown operation " + name);
+        return d.submit_operation_if_current(generation ? *generation : d.verified_generation(), operation);
     }
 
     const char *stage(hand::CommandStage value) {
@@ -351,11 +337,6 @@ namespace {
 
     // Wire fields and model rules live in Hand C++. Only the public SDK
     // vocabulary is translated here; no model table is maintained by pybind.
-    constexpr const char *command_names[] = {
-        "angles", "speeds", "accelerations", "current_limits", "position_kp", "position_kd",
-        "torque_kd", "torques_limits", "torques", "motion_times", "stall_detection_times",
-        "stall_thresholds", "stall_hold_currents", "limit_compensations", "voltage_limits",
-        "temperature_limits", "stall_hold_torques"};
     constexpr const char *operations[] = {"read_device_info", "clear_faults", "enable", "disable",
         "calibrate", "save_parameters", "save_parameters_confirmed", "force_set_angles"};
     constexpr const char *confidence[] = {"measured", "documented", "approximate", "conflicting", "unknown"};
@@ -434,6 +415,11 @@ void bind_hand_runtime(py::module_ &m) {
     // through discovery and opening from older bindings with the same types.
     m.attr("hand_force_sample_schema") = py::int_(2);
     m.attr("hand_serial_discovery_line") = py::bool_(true);
+    m.attr("hand_can_generation") = py::bool_(true);
+    m.attr("hand_operation_generation") = py::bool_(true);
+    // Keep the complete C++ identity between Python close/open cycles. The
+    // opaque value owns neither the device nor any transport resources.
+    py::class_<hand::DeviceIdentity>(m, "_HandIdentity");
     using Candidate = hand::DiscoveryCandidate;
     py::class_<Candidate>(m, "HandDiscoveryCandidate")
         .def_property_readonly("identity", [](const Candidate &c) { return identity(c.identity()); })
@@ -615,6 +601,14 @@ void bind_hand_runtime(py::module_ &m) {
         .def(py::init([](Config c, const Candidate &candidate) {
             return candidate.create_bound_device(std::move(c));
         }))
+        .def(py::init([](Config c, const hand::DeviceIdentity &expected) {
+            return std::make_unique<Device>(std::move(c), Device::TransportFactory{}, expected);
+        }))
+        .def_property_readonly("identity_pin", [](const Device &d) {
+            auto pin = d.get_identity();
+            if (!pin) throw hand::DeviceNotReadyError("hand identity unavailable after open");
+            return std::move(*pin);
+        })
         .def_property_readonly("is_open", &Device::is_open)
         .def_property_readonly("verified_generation", &Device::verified_generation)
         .def("capabilities", [](const Device &d, bool verified) -> py::object {
@@ -630,6 +624,11 @@ void bind_hand_runtime(py::module_ &m) {
         })
         .def("open", &Device::open, py::call_guard<py::gil_scoped_release>())
         .def("close", &Device::close, py::call_guard<py::gil_scoped_release>())
+        .def("close_until", [](Device &d, double deadline) {
+            if (!std::isfinite(deadline) || std::abs(deadline) >= duration<double>(steady_clock::duration::max()).count())
+                throw hand::ValidationError("invalid shutdown deadline");
+            d.close_until(steady_clock::time_point(duration_cast<steady_clock::duration>(duration<double>(deadline))));
+        }, py::call_guard<py::gil_scoped_release>())
         .def("recover", [](Device &d, double sec) { d.recover_for(timeout(sec)); }, py::call_guard<py::gil_scoped_release>())
         .def("read", &read_sample)
         .def("read_force", [](Device &d, const std::vector<std::string> &fields, double sec) {
@@ -637,9 +636,21 @@ void bind_hand_runtime(py::module_ &m) {
             auto value = [&] { py::gil_scoped_release unlocked; return d.get_force(fields, wait); }();
             return sample(value);
         })
-        .def("submit", &submit, py::call_guard<py::gil_scoped_release>())
-        .def("operate", &operate, py::call_guard<py::gil_scoped_release>())
-        .def("snapshot", [](const Device &d) { return snapshot(d.get_cached_snapshot()); })
+        .def("submit", &submit, py::arg("name"), py::arg("values"), py::arg("generation") = py::none(),
+             py::call_guard<py::gil_scoped_release>())
+        .def("operate", &operate, py::arg("name"), py::arg("values"), py::arg("generation") = py::none(),
+             py::call_guard<py::gil_scoped_release>())
+        .def("snapshot", [](const Device &d, std::optional<std::pair<uint64_t, uint64_t>> previous) -> py::object {
+            auto value = [&]() -> std::optional<hand::HandSnapshot> {
+                py::gil_scoped_release unlocked;
+                if (previous)
+                    return d.cached_snapshot_if_changed(previous->first, previous->second);
+                return d.get_cached_snapshot();
+            }();
+            if (!value)
+                return py::none();
+            return snapshot(*value);
+        }, py::arg("previous") = py::none())
         .def("wait_snapshot", [](const Device &d, uint64_t generation, uint64_t sequence, double sec, bool feedback) {
             hand::HandSnapshot previous;
             previous.connection_generation = generation;
@@ -665,10 +676,15 @@ void bind_hand_runtime(py::module_ &m) {
             auto c = [&] { py::gil_scoped_release unlocked; return d.get_can_configuration(timeout(sec)); }();
             return py::make_tuple(c.request_id, static_cast<int>(c.interface_mode), c.brs, c.nominal_bitrate, c.data_bitrate);
         })
-        .def("write_can_configuration", [](Device &d, uint8_t si, const std::string &bytes, double sec) {
-            d.write_can_configuration(si, {bytes.begin(), bytes.end()}, timeout(sec));
-        }, py::call_guard<py::gil_scoped_release>())
-        .def("health", [](Device &d) { return health(d.get_health()); })
+        .def("write_can_configuration", [](Device &d, uint8_t si, const std::string &bytes, double sec,
+                                           std::optional<uint64_t> generation) {
+            d.write_can_configuration(si, {bytes.begin(), bytes.end()}, timeout(sec), generation);
+        }, py::arg("sub_index"), py::arg("payload"), py::arg("timeout"),
+           py::arg("expected_generation") = py::none(), py::call_guard<py::gil_scoped_release>())
+        .def("health", [](Device &d) {
+            auto value = [&] { py::gil_scoped_release unlocked; return d.get_health(); }();
+            return health(value);
+        })
         .def("start_polling", [](Device &d, const std::map<std::string, double> &rates, int policy,
                                  const std::vector<std::pair<std::string, double>> &force) {
             hand::PollingPlan plan;

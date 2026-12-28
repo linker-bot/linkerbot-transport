@@ -38,6 +38,7 @@ class CANFDTransportKey:
     channel_index: int
     library_path: str | None
     config: CANFDConfigOptions
+    factory_identity: int | None = None
 
 
 def _vendor_key(
@@ -45,6 +46,7 @@ def _vendor_key(
     channel_index: int,
     library_path: str | Path | None,
     config: CANFDConfigOptions | None,
+    factory_identity: int | None = None,
 ) -> CANFDTransportKey:
     """Normalize one MiniCANFD profile for both managed and direct opens."""
     if not isinstance(device_index, int) or isinstance(device_index, bool):
@@ -72,6 +74,7 @@ def _vendor_key(
         channel_index,
         normalized_path,
         normalized_config,
+        factory_identity,
     )
 
 
@@ -101,7 +104,13 @@ class CANFDTransport(ManagedMessageTransport[CANFDMessage]):
             or max_consecutive_errors <= 0
         ):
             raise ValidationError("max_consecutive_errors must be a positive int")
-        self._key = _vendor_key(device_index, channel_index, library_path, config)
+        self._key = _vendor_key(
+            device_index,
+            channel_index,
+            library_path,
+            config,
+            None if dispatcher_factory is None else id(dispatcher_factory),
+        )
         self._injected_dispatcher = dispatcher_factory is not None
         self._native_compatible = (
             not self._injected_dispatcher
@@ -150,6 +159,7 @@ class SocketCANFDTransportKey:
     fd: bool
     auto_reconfigure: bool
     receive_own_messages: bool
+    factory_identity: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +174,7 @@ class PythonCANFDTransportKey:
     receive_own_messages: bool
     bus_options: tuple[tuple[str, BusOption], ...]
     timing: tuple[tuple[str, int], ...]
+    factory_identity: int | None = None
 
 
 class PythonCANFDTransport(ManagedMessageTransport[CANFDMessage]):
@@ -210,6 +221,7 @@ class PythonCANFDTransport(ManagedMessageTransport[CANFDMessage]):
             receive_own_messages,
             options,
             timing_values,
+            None if dispatcher_factory is None else id(dispatcher_factory),
         )
         self._injected_dispatcher = dispatcher_factory is not None
         self._native_compatible = (
@@ -305,6 +317,7 @@ class SocketCANFDTransport(ManagedMessageTransport[CANFDMessage]):
             fd,
             auto_reconfigure,
             receive_own_messages,
+            None if dispatcher_factory is None else id(dispatcher_factory),
         )
 
         self._injected_dispatcher = dispatcher_factory is not None

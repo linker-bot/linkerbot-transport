@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- Include O6B on classic CAN and CAN FD, A30 product variants and H75 Pro in the full native wheel. A7 Lite now uses per-axis command limits and feedback decoding.
+- Expose H75 Pro PP enable, profile settings, alarm reset, drive zero calibration and stop status. Recheck drive state that expires while another register is being read.
+
+### Changed
+- Bind Hand operations and configuration writes to the connection that accepted them. Reject incompatible native builds before opening a device.
+- Share the same channel across Arm and Hand. Account for all in-flight frames, including C++ submissions, and avoid rescanning unchanged receipts and snapshots.
+- Include time spent waiting for the serial lock in the I/O deadline. Check cancellation and remaining time again before writing.
+
+### Fixed
+- Snapshot mutable CAN frames on admission, drain claimed writes on shutdown and preserve confirmed results across worker and callback failures.
+- Deliver callbacks outside I/O locks and release idle references. Close replacement sessions during recovery even if an exception traceback retains the previous runtime.
+- Report interrupted serial workers and clean up failed dispatcher startup before reopening a route.
+
+### Migration
+- Install the full 2.1 wheel alongside Hand or Arm 2.1. Existing Python imports and installation extras are unchanged. Select H75 Pro explicitly; automatic identification still returns H75.
+
 ## [2.0.0] - 2026-12-26
 
 ### Changed

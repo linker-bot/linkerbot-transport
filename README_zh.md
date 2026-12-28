@@ -3,7 +3,7 @@
 `linkerbot-transport` 是 Linkerbot 设备 SDK 共用的物理通信层，提供经典 CAN、
 CAN FD、精确接收路由、可观测发送回执、共享连接租约和有界发送调度。
 
-[English](https://github.com/linker-bot/linkerbot-transport/blob/main/README.md)
+[English](https://github.com/linker-bot/linkerbot-transport/blob/2.1.0/README.md)
 
 ## 安装
 
@@ -16,12 +16,18 @@ python -m pip install "linkerbot-arm[kinetix]"
 
 只使用通信层时，安装 `"linkerbot-transport[all]"`，或按需选择 `[can]`、`[canfd]`、`[rs485]`。
 
-### 安装配套的 2.0.0 wheel
+2.1.0 完整 wheel 包含 O6B、H75 Pro 和 A7 Lite 的逐轴 MIT 指令与反馈。
+H75 Pro 支持 PP 速度曲线、清错和驱动标零，七轴软件零偏默认均为 0。
+自动发现无法区分 H75 和 H75 Pro，使用 Pro 时请显式指定型号。
 
-将配套的 wheel 放入 `./wheels`，在新建的虚拟环境中安装。臂手同装时请同时升级，避免混用 1.x 和 2.x。
+可通过 `arm_protocol.mit_axis_limits` 获取 A7 Lite 七轴量程。七轴批次在冷却结束前均计为 7 帧在途。
+
+### 安装配套的 2.1.0 wheel
+
+Hand 和 Arm 2.1 需要 Transport `>=2.1.0,<3`。在同一个 Python 环境使用时请一起升级，避免混用 1.x 和 2.x。
 
 ```bash
-python -m pip install --only-binary=linkerbot-transport --find-links ./wheels "linkerbot-hand==2.0.0" "linkerbot-arm[kinetix]==2.0.0" "linkerbot-transport==2.0.0"
+python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
 python -m pip check
 ```
 
@@ -51,7 +57,7 @@ Python 保留消息类型、协议接口、上层任务和回调。显式选择�
 每台设备独立接收消息并在 Python 线程上发布回调。同盒不同通道分别管理，跨进程及独立链接的 C++ SDK 不共享。
 原生收发和已提交批次的发送间隔不依赖 Python GIL。配套臂手 SDK 将 CAN 周期反馈、已提交的位置轨迹和固定手部事务交给 C++ 工作线程，命令与轮询复用设备会话和通道写线程。轮询错过节拍会跳过，应用未提供新目标时不会自动生成指令。
 
-原生扩展在每次通知时批量收集已完成的发送回执。手部周期回复直接返回消息，省去逐帧重建路由信息的开销。
+原生扩展批量收集发送回执，单次替换或取消可以直接定位到队尾的回执，无需逐项检查前面无关的 FIFO。手部周期回复直接返回消息，省去逐帧重建路由信息的开销。
 Python 负责提供应用目标、发布 Future 和快照、调用用户回调，并处理依赖 Python 解码传感器结果的后续请求。
 自定义帧转换函数在调用线程执行，不进入原生总线工作线程。用 Python 模拟驱动或对端时，垃圾回收也会暂停模拟总线。
 

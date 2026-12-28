@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Hashable, Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, islice
@@ -29,6 +31,15 @@ from .receipts import BatchSendReceipt, SendOutcome, SendReceipt, _ReceiptTracke
 
 MessageT = TypeVar("MessageT")
 MessageT_contra = TypeVar("MessageT_contra", contravariant=True)
+
+
+def _snapshot(message: MessageT) -> MessageT:
+    # python-can is optional. Snapshot its mutable Message before advancing
+    # a producer that may reuse the same object for the next frame.
+    can = sys.modules.get("can")
+    if can is not None and isinstance(message, getattr(can, "Message", ())):
+        return deepcopy(message)
+    return message
 
 
 class _BatchDispatch(Protocol[MessageT_contra]):
@@ -262,18 +273,24 @@ class TransmitArbiter(Generic[MessageT]):
             self._accepting = True
             if self._mode is TransmitMode.CALLER:
                 return
-            worker = WorkerThread(
-                target=self._run,
-                daemon=True,
-                name="LinkerbotTransmitArbiter.tx",
-            )
-            self._worker = worker
+            self._worker = None
             try:
-                worker.start()
-            except BaseException:
-                # start() can raise after OS creation, even before ident is
-                # visible. Keep the exit responsibility and forbid reopening.
+                self._worker = WorkerThread(
+                    target=self._run,
+                    daemon=True,
+                    name="LinkerbotTransmitArbiter.tx",
+                )
+                self._worker.start()
+            except BaseException as error:
                 self._accepting = False
+                # A refused start has no worker to signal exit. An interrupt
+                # can instead arrive after OS creation but before ident is set.
+                if (
+                    isinstance(error, (RuntimeError, OSError))
+                    and self._worker is not None
+                    and self._worker.ident is None
+                ):
+                    self._worker = None
                 self._condition.notify_all()
                 raise
 
@@ -364,7 +381,7 @@ class TransmitArbiter(Generic[MessageT]):
     def submit(self, message: MessageT, options: SendOptions) -> SendReceipt:
         """Accept one bounded send and return immediately with its receipt."""
 
-        return self._submit(message, options)
+        return self._submit(_snapshot(message), options)
 
     def submit_fifo_batch(
         self,
@@ -382,7 +399,7 @@ class TransmitArbiter(Generic[MessageT]):
         A backend failure stops the batch and the receipt exposes its sent prefix.
         Optional admission age includes the oldest queued or in-flight work.
         """
-        batch = tuple(islice(messages, self._fifo_capacity + 1))
+        batch = tuple(map(_snapshot, islice(messages, self._fifo_capacity + 1)))
         if not batch:
             raise ValidationError("a FIFO batch must contain at least one frame")
         if max_pending_age_s is not None:
@@ -562,6 +579,7 @@ class TransmitArbiter(Generic[MessageT]):
             deadline_at_s=deadline_at_s,
         )
         superseded: SendReceipt
+        message = _snapshot(message)
         with self._condition:
             if not self._accepting:
                 raise ClosedError("transmit arbiter is closed")
@@ -688,6 +706,9 @@ class TransmitArbiter(Generic[MessageT]):
                 self._worker = None
 
     def _run(self) -> None:
+        with self._condition:
+            if self._worker is not threading.current_thread():
+                return
         unexpected: BaseException | None = None
         pending: tuple[_PendingSend[MessageT], ...] = ()
         orphaned: _PendingSend[MessageT] | None = None

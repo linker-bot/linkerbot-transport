@@ -89,12 +89,19 @@ runs:
       env:
         PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         JUNIT_PATH: ${{ github.workspace }}/reports/integration.xml
+        HAND_PATH: ${{ inputs.hand-path }}
+        ARM_PATH: ${{ inputs.arm-path }}
       run: |
         python_command=(python)
+        root="$GITHUB_WORKSPACE"
         if [[ "$RUNNER_OS" == Windows ]]; then
           python_command=(micromamba run -n arm-ci python)
+          root=$(cygpath -am "$root")
         fi
-        "${python_command[@]}" -m pytest -p pytest_timeout --timeout=60 integration/tests --junitxml="$JUNIT_PATH"
+        # Use the peers from the reviewed SDK checkouts while testing installed wheels.
+        "${python_command[@]}" -m pytest -p pytest_timeout --timeout=60 \
+          -o "pythonpath=$root/$HAND_PATH $root/$ARM_PATH/tests/arm/h75" \
+          integration/tests integration/test_h75_pro_o6b.py --junitxml="$JUNIT_PATH"
     - uses: actions/upload-artifact@v7
       if: always()
       with:

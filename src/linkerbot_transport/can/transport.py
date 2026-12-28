@@ -32,6 +32,7 @@ class CANTransportKey:
     bitrate: int = 1_000_000
     receive_own_messages: bool = False
     bus_options: tuple[tuple[str, BusOption], ...] = ()
+    factory_identity: int | None = None
 
 
 class CANTransport(ManagedMessageTransport[can.Message]):
@@ -87,6 +88,7 @@ class CANTransport(ManagedMessageTransport[can.Message]):
             bitrate,
             receive_own_messages,
             options,
+            None if dispatcher_factory is None else id(dispatcher_factory),
         )
 
         if dispatcher_factory is None:

@@ -137,7 +137,7 @@ class SendReceipt(Future[SendResult]):
         """Atomically record that replacement is no longer allowed."""
 
         with self._transition_lock:
-            if self.done():
+            if self._outcome is not None or self.done():
                 return False
             if self._claimed_at_s is None:
                 self._claimed_order = next_event_order()
@@ -145,52 +145,54 @@ class SendReceipt(Future[SendResult]):
             return True
 
     def _dispatch(self) -> bool:
-        with self._transition_lock:
-            if self.done():
-                return False
-            now = self._monotonic()
-            if self._claimed_at_s is None:
-                self._claimed_order = next_event_order()
-                self._claimed_at_s = now
-            self._outcome = SendOutcome.DISPATCHED
-            self.set_result(
-                SendResult(
-                    outcome=SendOutcome.DISPATCHED,
-                    generation=self._generation,
-                    accepted_at_s=self._accepted_at_s,
-                    claimed_at_s=self._claimed_at_s,
-                    completed_at_s=now,
-                    claimed_order=self._claimed_order,
-                )
-            )
-            return True
+        return self._complete(SendOutcome.DISPATCHED)
 
     def _supersede(self) -> bool:
-        with self._transition_lock:
-            if self.done() or self._claimed_at_s is not None:
-                return False
-            now = self._monotonic()
-            self._outcome = SendOutcome.SUPERSEDED
-            self.set_result(
-                SendResult(
-                    outcome=SendOutcome.SUPERSEDED,
-                    generation=self._generation,
-                    accepted_at_s=self._accepted_at_s,
-                    claimed_at_s=None,
-                    completed_at_s=now,
-                )
-            )
-            return True
+        return self._complete(SendOutcome.SUPERSEDED)
 
     def _fail(self, error: BaseException) -> bool:
         if not isinstance(error, BaseException):
             raise TypeError("error must be a BaseException")
-        with self._transition_lock:
-            if self.done():
-                return False
-            self._outcome = SendOutcome.FAILED
-            self.set_exception(error)
+        return self._complete(SendOutcome.FAILED, error)
+
+    def _complete(
+        self, outcome: SendOutcome, error: BaseException | None = None
+    ) -> bool:
+        reserved = False
+        try:
+            with self._transition_lock:
+                if self._outcome is not None or self.done():
+                    return False
+                if outcome is SendOutcome.SUPERSEDED and self._claimed_at_s is not None:
+                    return False
+                if error is None:
+                    now = self._monotonic()
+                    if outcome is SendOutcome.DISPATCHED and self._claimed_at_s is None:
+                        self._claimed_order = next_event_order()
+                        self._claimed_at_s = now
+                    result = SendResult(
+                        outcome=outcome,
+                        generation=self._generation,
+                        accepted_at_s=self._accepted_at_s,
+                        claimed_at_s=self._claimed_at_s,
+                        completed_at_s=now,
+                        claimed_order=self._claimed_order,
+                    )
+                reserved = True
+                self._outcome = outcome
+            # Future invokes user callbacks synchronously. Allow readers on
+            # other threads to inspect the committed metadata during callbacks.
+            if error is None:
+                self.set_result(result)
+            else:
+                self.set_exception(error)
             return True
+        except BaseException:
+            # Only an unpublished result can be retried by receipt cleanup.
+            if reserved and not self.done():
+                with self._transition_lock:
+                    self._outcome = None
+            raise
 
 
 class BatchSendReceipt(SendReceipt):
@@ -278,7 +280,7 @@ class _ReceiptTracker:
 
     def supersede(self, receipt: SendReceipt) -> None:
         self.register_superseded(receipt)
-        self._publish_many((receipt,))
+        self.publish_many((receipt,))
 
     def is_superseded(self, receipt: SendReceipt) -> bool:
         with self._lock:
@@ -292,22 +294,17 @@ class _ReceiptTracker:
         with self._lock:
             self._pending.pop(receipt, None)
 
-    def succeed(self, receipt: SendReceipt) -> None:
-        self.succeed_many((receipt,))
-
-    def succeed_many(self, receipts: tuple[SendReceipt, ...]) -> None:
-        """Commit a physical batch before any synchronous completion callback."""
-
+    def confirm_many(self, receipts: tuple[SendReceipt, ...]) -> None:
+        """Record backend success while serialized with physical transmission."""
         with self._lock:
             self._resolve_locked(receipts, None)
-        self._publish_many(receipts)
 
     def fail(self, receipt: SendReceipt, error: BaseException) -> None:
         with self._lock:
             self._resolve_locked((receipt,), error)
-        self._publish_many((receipt,))
+        self.publish_many((receipt,))
 
-    def fail_all(self, error: BaseException) -> None:
+    def fail_all(self, error: BaseException, *, defer_claimed: bool = False) -> None:
         publisher = object()
         try:
             with self._lock:
@@ -316,9 +313,17 @@ class _ReceiptTracker:
                     and not self._needs_failure_resolution
                 ):
                     return
-                receipts = tuple(self._pending)
+                # During orderly stop, a claimed write can still return success.
+                # Only force its failure after the bounded worker drain.
+                receipts = tuple(
+                    r
+                    for r, result in self._pending.items()
+                    if not defer_claimed
+                    or result is not _UNRESOLVED
+                    or r.claimed_at_s is None
+                )
                 self._resolve_locked(receipts, error)
-                self._needs_failure_resolution = False
+                self._needs_failure_resolution = len(receipts) < len(self._pending)
                 if self._failure_publisher is not None:
                     return
                 # Reentrant stop callbacks leave publication to this owner,
@@ -329,7 +334,7 @@ class _ReceiptTracker:
             while receipts:
                 attempted.update(receipts)
                 try:
-                    self._publish_many(receipts)
+                    self.publish_many(receipts)
                 except BaseException as publication_error:
                     if interrupted is None:
                         interrupted = publication_error
@@ -368,7 +373,7 @@ class _ReceiptTracker:
         }
         self._pending.update(resolutions)
 
-    def _publish_many(self, receipts: tuple[SendReceipt, ...]) -> None:
+    def publish_many(self, receipts: tuple[SendReceipt, ...]) -> None:
         interrupted: BaseException | None = None
         for receipt in receipts:
             try:

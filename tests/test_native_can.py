@@ -1,6 +1,8 @@
 """Exercise the shared C++ CAN runtime through Python devices and a virtual peer."""
 
+import gc
 import threading
+import weakref
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -69,6 +71,24 @@ def channel(request, monkeypatch):
                 return device
 
             yield attach, buses, peer
+
+
+def test_native_batch_snapshots_each_yield_before_advancing(channel):
+    attach, _, peer = channel
+    device = attach("hand")
+    message = frame(1)
+
+    def reuse(values):
+        for value in values:
+            message.data[0] = value
+            yield message
+
+    with pytest.raises(ValidationError):
+        device.tx.submit_fifo_batch(reuse(range(33)), endpoint_id="hand")
+    sent = device.tx.submit_fifo_batch(reuse([7, 8, 9]), endpoint_id="hand")
+    sent.result(timeout=1)
+    assert [peer.recv(timeout=1).data[0] for _ in range(3)] == [7, 8, 9]
+    assert peer.recv(timeout=0) is None
 
 
 def test_native_receive_budget_and_event_order_within_one_coarse_tick(monkeypatch):
@@ -292,6 +312,8 @@ def test_native_arm_final_cooldown_leaves_writer_available_to_hand(channel):
     assert receive_id(peer) == 2
     assert not cooling.done()
     assert arm.get_arbiter_health().in_flight
+    assert arm.get_arbiter_health().in_flight_frames == 1
+    assert hand.get_arbiter_health().in_flight_frames == 0
     arm.close()
     assert cooling.result(timeout=1).outcome == SendOutcome.DISPATCHED
 
@@ -316,6 +338,8 @@ def test_native_slow_send_isolates_admission_and_cancels_only_selected_work(
     try:
         active = arm.tx.submit_fifo_batch((frame(1), frame(2)), endpoint_id="arm")
         assert entered.wait(1)
+        assert arm.get_arbiter_health().in_flight_frames == 2
+        assert hand.get_arbiter_health().in_flight_frames == 0
         motion = arm.tx.submit_fifo_batch((frame(3), frame(4)), endpoint_id="arm")
         read = arm.tx.submit_fifo(frame(5), endpoint_id="arm")
         with pytest.raises(QueueFullError):
@@ -452,6 +476,10 @@ def test_native_callback_failure_does_not_lose_accepted_receipts(channel, monkey
         if len(attempts) == 2:
             raise SystemExit("callback failed after completion")
 
+    def broken_handler(*args):
+        raise RuntimeError("notification log sink failed")
+
+    monkeypatch.setattr(native._LOG, "exception", broken_handler)
     monkeypatch.setattr(_Receipt, "publish", interrupt_once)
     a = arm.tx.submit_fifo(frame(1), endpoint_id="arm")
     assert a.result(timeout=1).generation == a.generation
@@ -763,11 +791,267 @@ def test_native_thread_creation_failure_releases_channel(channel, monkeypatch):
         raise RuntimeError("thread allocation failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(native.threading, "Thread", fail)
+        patch.setattr(native, "WorkerThread", fail)
         with pytest.raises(RuntimeError, match="allocation failed"):
             attach("hand")
     assert attach("hand", capacity=3).get_health().connected
     assert len(buses) == 2
+
+
+@pytest.mark.parametrize("delayed_bootstrap", [False, True])
+def test_interrupted_notifier_cannot_observe_reopen(
+    channel, monkeypatch, delayed_bootstrap
+):
+    attach, _, _ = channel
+    device = attach("hand")
+    device.close()
+    start = threading.Thread.start
+    workers = []
+    stale = threading.Event()
+
+    def interrupt(worker):
+        if not worker.name.startswith("LinkerbotNative-"):
+            return start(worker)
+        workers.append(worker)
+        if not delayed_bootstrap:
+            start(worker)
+        raise KeyboardInterrupt("interrupted startup")
+
+    def check_owner():
+        if threading.current_thread() is workers[0]:
+            stale.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            device.open()
+    old = workers[0]
+    assert not old.is_alive()
+    device._cycle_notify = check_owner
+    device.open()
+    if delayed_bootstrap:
+        old.start()
+        old.join(1)
+    assert not old.is_alive()
+    assert not stale.is_set()
+    assert device.get_health().connected
+
+
+def test_close_deadline_includes_wait_for_device_ownership(channel):
+    attach, _, _ = channel
+    device = attach("hand")
+    held, release = threading.Event(), threading.Event()
+
+    def busy():
+        with device._lifecycle:
+            held.set()
+            release.wait(2)
+
+    owner = threading.Thread(target=busy)
+    owner.start()
+    try:
+        assert held.wait(1)
+        with pytest.raises(TimeoutError):
+            device._close_until(_native_tx.monotonic() + 0.02)
+    finally:
+        release.set()
+        owner.join(1)
+    device.close()
+    assert device.get_health().state is TransportState.CLOSED
+
+
+def test_interrupted_close_does_not_retire_a_running_callback(channel, monkeypatch):
+    attach, _, peer = channel
+    device = attach("hand")
+    worker = device._thread
+    entered, release = threading.Event(), threading.Event()
+
+    def callback():
+        entered.set()
+        release.wait(3)
+
+    def interrupt(timeout):
+        raise KeyboardInterrupt
+
+    device.subscribe_routes([CANRouteKey(1, False)], on_available=callback)
+    peer.send(frame(1))
+    try:
+        assert entered.wait(1)
+        with monkeypatch.context() as patch:
+            patch.setattr(worker.exited, "wait", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                device.close()
+        # Interrupted joins can make is_alive report false before cleanup.
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "is_alive", lambda: False)
+            device._timeout = 0.02
+            with pytest.raises(TimeoutError):
+                device.close()
+            assert device.get_health().state is TransportState.CLOSING
+    finally:
+        release.set()
+        device._timeout = 2
+    device.close()
+    assert worker.exited.is_set()
+    device.open()
+    assert device.get_health().connected
+
+
+def test_native_observes_late_registration_without_another_completion(
+    channel, monkeypatch
+):
+    attach, buses, peer = channel
+    device = attach("hand")
+    first = device.tx.submit_fifo(frame(20), endpoint_id="hand")
+    first.result(timeout=1)
+    assert receive_id(peer) == 20
+    gate, entered = threading.Event(), threading.Event()
+    send = buses[0].send
+
+    def pause(message, **kwargs):
+        entered.set()
+        assert gate.wait(3)
+        return send(message, **kwargs)
+
+    monkeypatch.setattr(buses[0], "send", pause)
+    try:
+        pending = device.tx.submit_fifo(frame(21), endpoint_id="hand")
+        assert entered.wait(1)
+        following = device.tx.submit_fifo(frame(22), endpoint_id="hand")
+        with device._lock:
+            # Even when a scan just found no new results, observing an
+            # already-completed ticket must not wait for the next write.
+            assert not device.tx.collect()
+            late = device.tx.observe(first.ticket)
+        assert late.result(timeout=1).outcome is SendOutcome.DISPATCHED
+    finally:
+        gate.set()
+    assert pending.result(timeout=1).outcome is SendOutcome.DISPATCHED
+    assert following.result(timeout=1).outcome is SendOutcome.DISPATCHED
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_single_tail_completion_skips_unrelated_fifo(channel, monkeypatch, replace):
+    attach, _, peer = channel
+    arm = attach("arm", period=3600, capacity=64)
+    arm.tx.submit_fifo(frame(1), endpoint_id="arm")
+    assert receive_id(peer) == 1
+    error = ClosedError("cancelled")
+    with arm._lock:
+        for i in range(32):
+            arm.tx.submit_fifo(frame(2 + i), endpoint_id="arm")
+        latest = dict(endpoint_id="arm", command_family="angles")
+        tail = arm.tx.submit_latest(frame(40), **latest)
+        assert not arm.tx.collect()
+        collect = _native.Ticket.completed_results
+        sizes = []
+
+        def measured(pending, limit=0):
+            sizes.append(len(pending))
+            return collect(pending, limit)
+
+        monkeypatch.setattr(_native.Ticket, "completed_results", staticmethod(measured))
+        if replace:
+            arm.tx.replace_latest_if_pending(frame(41), **latest)
+        else:
+            arm.tx.cancel_endpoint("arm", error, receipts=[tail], wait=False)
+    if replace:
+        assert tail.result(timeout=1).outcome is SendOutcome.SUPERSEDED
+    else:
+        assert tail.exception(timeout=1) is error
+    assert sizes[0] == 1
+
+
+def test_native_completion_during_collection_cannot_hide_older_result(
+    channel, monkeypatch
+):
+    attach, _, peer = channel
+    arm = attach("arm", period=3600)
+    arm.tx.submit_fifo(frame(1), endpoint_id="arm")
+    assert receive_id(peer) == 1
+    error = ClosedError("cancelled")
+    with arm._lock:
+        earlier, later = [
+            arm.tx.submit_fifo(frame(i), endpoint_id="arm") for i in (2, 3)
+        ]
+        assert not arm.tx.collect()
+        collect = _native.Ticket.completed_results
+        raced = False
+
+        def during_scan(pending, limit=0):
+            nonlocal raced
+            if not raced:
+                raced = True
+                # This completion is earlier in the dictionary, but occurs
+                # after the worker sampled the revision for the later one.
+                arm.tx.cancel_endpoint("arm", error, receipts=[earlier], wait=False)
+            return collect(pending, limit)
+
+        monkeypatch.setattr(
+            _native.Ticket, "completed_results", staticmethod(during_scan)
+        )
+        arm.tx.cancel_endpoint("arm", error, receipts=[later], wait=False)
+    assert earlier.exception(timeout=1) is error
+    assert later.exception(timeout=1) is error
+    assert raced
+
+
+def test_cancelled_ticket_and_duplicate_observer_publish_behind_cooling_head(
+    channel, monkeypatch
+):
+    attach, _, peer = channel
+    arm = attach("arm", period=3600)
+    head = arm.tx.submit_fifo(frame(1), endpoint_id="arm")
+    assert receive_id(peer) == 1
+    error = ClosedError("cancelled")
+    with arm._lock:
+        tail = arm.tx.submit_fifo(frame(2), endpoint_id="arm")
+        duplicate = arm.tx.observe(tail.ticket)
+        following = arm.tx.submit_fifo(frame(3), endpoint_id="arm")
+        original = tail.publish
+
+        def interrupt_once(result):
+            monkeypatch.setattr(tail, "publish", original)
+            raise RuntimeError("interrupted conversion")
+
+        monkeypatch.setattr(tail, "publish", interrupt_once)
+        assert not arm.tx.collect()
+        assert (
+            arm.tx.cancel_endpoint("arm", error, receipts=[tail, duplicate], wait=False)
+            == 1
+        )
+    assert duplicate.exception(timeout=1) is error
+    assert tail.exception(timeout=1) is error
+    assert not head.done() and not following.done()
+    assert peer.recv(timeout=0) is None
+
+
+def test_idle_notifier_releases_published_receipts_and_closed_routes(channel):
+    attach, _, _ = channel
+    device = attach("hand")
+    dropped, released = threading.Event(), threading.Event()
+    with device._lock:
+        route = device.subscribe_routes([CANRouteKey(2, False)])
+        receipt = device.tx.submit_fifo(frame(1), endpoint_id="hand")
+        weakref.finalize(route, dropped.set)
+        weakref.finalize(receipt, released.set)
+        route.close()
+        del receipt, route
+    gc.collect()
+    assert dropped.wait(1) and released.wait(1)
+    assert device.get_health().connected
+
+
+def test_notifier_closing_itself_drains_terminal_tickets(channel):
+    attach, _, peer = channel
+    arm = attach("arm", period=3600)
+    cooling = arm.tx.submit_fifo(frame(1), endpoint_id="arm")
+    assert receive_id(peer) == 1
+    worker = arm._thread
+    arm.subscribe_routes([CANRouteKey(2, False)], on_available=arm.close)
+    peer.send(frame(2))
+    assert worker.wait_exited(1)
+    assert cooling.result(timeout=1).outcome is SendOutcome.DISPATCHED
 
 
 def test_native_last_close_can_retry_driver_shutdown(channel, monkeypatch):
@@ -801,13 +1085,13 @@ def test_native_callback_can_close_during_external_join(channel, monkeypatch):
             hand.close()
             finished.set()
 
-    join = hand._thread.join
+    wait_exited = hand._thread.wait_exited
 
     def observe_join(timeout):
         joining.set()
-        join(timeout)
+        return wait_exited(timeout)
 
-    monkeypatch.setattr(hand._thread, "join", observe_join)
+    monkeypatch.setattr(hand._thread, "wait_exited", observe_join)
     hand._timeout = 0.5
     hand.subscribe_routes([CANRouteKey(1, False)], on_available=callback)
     peer.send(frame(1))

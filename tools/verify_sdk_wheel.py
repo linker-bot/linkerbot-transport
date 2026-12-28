@@ -32,7 +32,8 @@ def check_virtual_buses(*, kinetix):
 
 
 def _check_public_devices(*, kinetix):
-    from linkerbot_arm import A7
+    import can
+    from linkerbot_arm import H75Pro
     from linkerbot_hand import HandDevice
 
     from linkerbot_transport import _native
@@ -43,39 +44,47 @@ def _check_public_devices(*, kinetix):
     peer_type = fixtures["CANPeer"]
 
     class SharedWire:
-        def __init__(self, side, marker):
+        def __init__(self, marker):
             self.hand = fixtures["HandWire"]("left", marker)
-            self.arm = fixtures["ArmWire"](side, marker / 1000)
+            self.motor_ids = range(marker, marker + 7)
 
         def respond(self, message):
             if message.arbitration_id == self.hand.arbitration_id:
                 return self.hand.respond(message)
-            return self.arm.respond(message)
+            # Pro position register: signed IQ24 motor turns, big endian.
+            mid = message.arbitration_id
+            assert mid in self.motor_ids and bytes(message.data) == b"\x06"
+            payload = b"\x06" + (mid << 20).to_bytes(4, "big")
+            return (
+                can.Message(arbitration_id=mid, is_extended_id=False, data=payload),
+            )
 
     with ExitStack() as stack:
         channels = []
         for side, first in (("left", 61), ("right", 51)):
             channel = f"wheel-{uuid.uuid4().hex}"
-            peer = peer_type("virtual", channel, SharedWire(side, first))
+            peer = peer_type("virtual", channel, SharedWire(first))
             stack.callback(peer.close)
-            # Unlike a planned motion this read needs no optional Pinocchio.
-            arm = stack.enter_context(A7(side, channel, "virtual"))
+            # Pro supports raw reads in the base install. A7 needs Pinocchio
+            # at construction and is exercised by FourDevices below.
+            arm = stack.enter_context(H75Pro(side, channel, "virtual"))
             hand = HandDevice(
                 model="L6", side="left", transport=CANTransport(channel, "virtual")
             )
             stack.callback(hand.close)
             hand.open()
             assert isinstance(hand._runtime._device, _native.HandRuntime)
-            assert isinstance(arm._can_dispatcher._device, _native.ArmDevice)
+            assert isinstance(arm._reader, _native.ArmDevice)
             channels.append((arm, hand, first))
 
         for arm, hand, first in channels:
-            assert abs(arm.get_angles()[0] - first / 1000) < 1e-3
+            turns = [mid / 16 for mid in range(first, first + 7)]
+            assert arm.get_motor_turns() == turns
             assert hand.get_angles(timeout=2).raw == (first,) * 6
             hand.set_angles((first + 1,) * 6).wait(timeout=2)
             assert hand.get_angles(timeout=2).raw == (first + 1,) * 6
             hand.close()
-            assert abs(arm.get_angles()[0] - first / 1000) < 1e-3
+            assert arm.get_motor_turns() == turns
 
     if kinetix:
         assert find_spec("pinocchio") is not None, (
@@ -130,6 +139,8 @@ def install_wheels(*, with_kinetix):
 
 
 def check_wheels(*, kinetix):
+    from linkerbot_transport import _native
+
     run("-m", "pip", "check")
     run(str(root / "tools/check_installed.py"))
     for package in ("linkerbot_arm", "linkerbot_hand"):
@@ -137,8 +148,14 @@ def check_wheels(*, kinetix):
         assert installed.is_relative_to(Path(sys.prefix))
     arm_dist = distribution("linkerbot-arm")
     urdfs = [file for file in arm_dist.files if file.suffix == ".urdf"]
-    assert len(urdfs) == 8 and all(file.locate().read_bytes() for file in urdfs), urdfs
-    print("Verified eight installed URDFs")
+    expected = {
+        f"{_native.arm_protocol.layout(model)['urdf']}__{side}.urdf"
+        for model in _native.arm_protocol.models()
+        for side in ("left", "right")
+    }
+    assert {file.name for file in urdfs} == expected, urdfs
+    assert all(file.locate().read_bytes() for file in urdfs), urdfs
+    print(f"Verified {len(urdfs)} installed URDFs")
     check_virtual_buses(kinetix=kinetix)
     print("Verified three installed SDKs on two virtual CAN channels")
 

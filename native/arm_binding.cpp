@@ -31,6 +31,9 @@
 
 namespace py = pybind11;
 namespace tr = linkerbot::transport;
+#if defined(LINKERBOT_ARM_HAS_H75_PRO_CONTROL) && defined(LINKERBOT_ARM_HAS_KINEMATICS)
+py::dict arm_line_summary(size_t, double, const linkerbot::arm::planning::Profiles &, double, double, double, double);
+#endif
 namespace {
     using linkerbot::arm::A7LiteState;
     using linkerbot::arm::Side;
@@ -299,12 +302,17 @@ namespace {
             return reply(wire::lite_reply(id, input(rx_id, data, true)));
         });
         m.attr("mit_limits") = wire::lite::mit_limits;
+        m.attr("mit_axis_limits") = wire::lite::axis_limits;
         m.attr("mit_hold_gains") = wire::lite::hold_gains;
         m.def("mit_hold", &wire::lite::hold);
         m.def("mit_validate", &wire::lite::validate_mit);
         m.def("lite_quantize", &wire::lite::quantize);
         m.def("mit", [](uint8_t id, double p, double v, double kp, double kd, double torque) {
             const auto frame = wire::mit(id, p, v, kp, kd, torque);
+            return py::make_tuple(frame.id, payload(frame));
+        });
+        m.def("mit_axis", [](uint8_t id, size_t axis, const wire::lite::MitFields &fields) {
+            const auto frame = wire::lite::encode_mit(id, axis, fields);
             return py::make_tuple(frame.id, payload(frame));
         });
     }
@@ -450,6 +458,8 @@ namespace {
 
     void bind_device(py::module_ &m) {
         using linkerbot::arm::ArmDevice;
+        py::register_exception<linkerbot::arm::MotionStopped>(m, "_ArmMotionStopped",
+                                                              m.attr("FaultedError").ptr());
         auto binding = py::class_<ArmDevice, std::shared_ptr<ArmDevice>>(
             m, "ArmDevice", py::release_gil_before_calling_cpp_dtor());
         py::class_<ArmDevice::LiteStatusProbe, std::shared_ptr<ArmDevice::LiteStatusProbe>>(
@@ -672,6 +682,196 @@ namespace {
                 device.start_polling(period_s);
             }, py::call_guard<py::gil_scoped_release>())
             .def("stop_polling", &ArmDevice::stop_polling, py::call_guard<py::gil_scoped_release>());
+#ifdef LINKERBOT_ARM_HAS_H75_PRO_CONTROL
+        m.attr("arm_pro_control_revision") = py::int_(2);
+        namespace planning = linkerbot::arm::planning;
+        binding
+            .def("pro_snapshot", [](ArmDevice &device, uint64_t after, double timeout_s) -> py::object {
+                const auto sample = [&] {
+                    if (timeout_s == 0) return device.h75_pro_snapshot(after);
+                    const auto deadline = arm_deadline(timeout_s);
+                    py::gil_scoped_release unlock;
+                    return device.wait_h75_pro_snapshot(after, deadline);
+                }();
+                if (!sample) return py::none();
+                py::tuple angles(7), speeds(7), currents(7);
+                for (size_t i = 0; i < 7; ++i) {
+                    const auto &axis = sample->joints[i];
+                    angles[i] = axis.angle.value();
+                    speeds[i] = axis.velocity.value();
+                    currents[i] = axis.current.value();
+                }
+                return py::make_tuple(sample->sequence, sample->captured_at_s, angles, speeds, currents);
+            })
+            .def("disconnect_snapshots", &ArmDevice::disconnect_h75_pro_snapshots,
+                 py::call_guard<py::gil_scoped_release>())
+            .def("calibration", [](ArmDevice &device) {
+                const auto c = device.h75_pro_calibration();
+                return std::make_pair(c.motor_turns_per_joint_turn, c.motor_zero_turns);
+            }, py::call_guard<py::gil_scoped_release>())
+            .def("read_feedback", [](ArmDevice &device, double timeout_s) {
+                const auto deadline = arm_deadline(timeout_s);
+                const auto snapshot = [&] {
+                    py::gil_scoped_release unlock;
+                    return device.read_feedback(deadline);
+                }();
+                py::tuple turns(7), speeds(7), currents(7);
+                for (size_t i = 0; i < 7; ++i) {
+                    const auto &axis = snapshot.joints[i];
+                    turns[i] = axis.h75_pro ? axis.h75_pro->motor_turns : axis.angle;
+                    speeds[i] = axis.h75_pro ? axis.h75_pro->velocity_fraction : axis.velocity;
+                    currents[i] = axis.current ? axis.current : axis.torque;
+                }
+                return py::make_tuple(snapshot.sequence, snapshot.captured_at_s, turns, speeds, currents);
+            })
+            .def("read_diagnostics", [](ArmDevice &device, double timeout_s) {
+                const auto deadline = arm_deadline(timeout_s);
+                const auto axes = [&] {
+                    py::gil_scoped_release unlock;
+                    return device.read_diagnostics(deadline);
+                }();
+                py::tuple result(axes.size());
+                for (size_t i = 0; i < axes.size(); ++i) {
+                    const auto &axis = axes[i];
+                    const auto &pro = *axis.h75_pro;
+                    result[i] = py::make_tuple(axis.motor_id, *axis.enabled, *axis.mode, *axis.temperature,
+                                              *pro.driver_temperature_c, *pro.bus_voltage_v,
+                                              pro.current_full_scale_a,
+                                              py::bytes(reinterpret_cast<const char *>(pro.alarm.data()),
+                                                        pro.alarm_bytes));
+                }
+                return result;
+            })
+            .def("start_polling", &ArmDevice::start_h75_pro_polling, py::call_guard<py::gil_scoped_release>());
+        using linkerbot::arm::ControlMode;
+#ifdef LINKERBOT_ARM_HAS_H75_PRO_ZERO
+        binding.def("calibrate_zero", [](ArmDevice &device, double timeout_s, uint64_t epoch) {
+            device.calibrate_pro_zero(arm_deadline(timeout_s), epoch);
+        }, py::call_guard<py::gil_scoped_release>());
+#endif
+#ifdef LINKERBOT_ARM_HAS_H75_PRO_PROFILE
+        using linkerbot::arm::H75Profile;
+        binding
+            .def("enable_pp", [](ArmDevice &device, double timeout_s, uint64_t epoch) {
+                device.enable_pro_mode(ControlMode::PP, arm_deadline(timeout_s), epoch);
+            }, py::call_guard<py::gil_scoped_release>())
+            .def("reset_error", [](ArmDevice &device, double timeout_s, uint64_t epoch) {
+                device.reset_pro_error(arm_deadline(timeout_s), epoch);
+            }, py::call_guard<py::gil_scoped_release>())
+            .def("set_profile", [](ArmDevice &device, const ArmState::Angles &values,
+                                   const std::string &kind, double timeout_s, uint64_t epoch) {
+                H75Profile profile;
+                if (kind == "velocity") profile = H75Profile::Velocity;
+                else if (kind == "acceleration") profile = H75Profile::Acceleration;
+                else if (kind == "deceleration") profile = H75Profile::Deceleration;
+                else throw std::invalid_argument("Unsupported H75 Pro profile");
+                device.write_pro_profile(profile, values, arm_deadline(timeout_s), epoch);
+            }, py::call_guard<py::gil_scoped_release>());
+#endif
+        binding
+            .def("set_calibration", [](ArmDevice &device, const std::optional<ArmState::Angles> &ratios,
+                                       const std::optional<ArmState::Angles> &zeros, double timeout_s) {
+                device.set_h75_pro_calibration(ratios, zeros, arm_deadline(timeout_s));
+            }, py::call_guard<py::gil_scoped_release>())
+            .def("read_positions", [](ArmDevice &device, bool angles, double timeout_s) {
+                return device.read_h75_pro_positions(arm_deadline(timeout_s), angles);
+            }, py::call_guard<py::gil_scoped_release>())
+            .def("target_replies", &ArmDevice::h75_pro_target_replies)
+            .def("set_control_mode", [](ArmDevice &device, const std::string &requested, double timeout_s,
+                                        std::optional<uint64_t> epoch) {
+                ControlMode mode;
+                if (requested == "PP") mode = ControlMode::PP;
+                else if (requested == "CSP") mode = ControlMode::CSP;
+                else if (requested == "CURRENT") mode = ControlMode::Current;
+                else throw std::invalid_argument("Unsupported H75 Pro control mode");
+                device.configure_pro_mode(mode, arm_deadline(timeout_s), epoch);
+            }, py::arg("mode"), py::arg("timeout_s"), py::arg("expected_epoch") = py::none(),
+               py::call_guard<py::gil_scoped_release>())
+            .def("is_software_stopped", &ArmDevice::h75_pro_software_stopped)
+            .def("pro_stop_pending", &ArmDevice::h75_pro_stop_pending)
+            .def("is_moving", &ArmDevice::h75_pro_moving)
+            .def("motion_epoch", &ArmDevice::h75_pro_motion_epoch)
+            .def("pro_enable_state", [](ArmDevice &device, bool refresh, double timeout_s) {
+                const auto deadline = arm_deadline(timeout_s);
+                const auto [axes, released] = [&] {
+                    py::gil_scoped_release unlock;
+                    return device.h75_pro_enable_state(refresh, deadline);
+                }();
+                py::tuple joints(axes.size());
+                for (size_t i = 0; i < axes.size(); ++i) {
+                    const auto &axis = axes[i];
+                    const bool fault = axis.h75_pro.value().has_alarm();
+                    joints[i] = py::make_tuple(axis.motor_id, axis.enabled, axis.status_at_s, fault, released,
+                                              axis.pro_target_valid_until() > tr::Clock::now());
+                }
+                return joints;
+            })
+            .def("set_target_age", &ArmDevice::set_h75_pro_target_age, py::call_guard<py::gil_scoped_release>())
+            .def("target_health", [](ArmDevice &device) {
+                const auto h = device.h75_pro_target_health();
+                return py::make_tuple(h.accepted, h.dispatched, h.superseded, h.failed, h.expired,
+                                      h.last, h.last ? h.last->result().total_frames : 0);
+            })
+            .def("set_targets", [](ArmDevice &device, const std::map<size_t, double> &angles,
+                                   const ArmState::Limits &limits, bool latest, std::optional<uint64_t> epoch,
+                                   std::optional<double> until) {
+                const auto deadline = native_can::send_options({}, 0, until, {}).deadline;
+                (void)device.set_h75_pro_targets(angles, limits, latest, deadline, epoch);
+            }, py::arg("angles"), py::arg("limits"), py::arg("latest"), py::arg("expected_epoch") = py::none(),
+               py::arg("until") = py::none(),
+               py::call_guard<py::gil_scoped_release>())
+            .def("move_j", [](ArmDevice &device, const ArmState::Angles &goal, const ArmState::Limits &limits,
+                              double timeout_s, const planning::Profiles &profiles, uint64_t epoch) {
+                device.move_h75_pro_j(goal, limits, arm_deadline(timeout_s), profiles, epoch);
+            }, py::call_guard<py::gil_scoped_release>());
+#ifdef LINKERBOT_ARM_HAS_KINEMATICS
+        binding
+            .def("move_l", [](ArmDevice &device, const planning::Pose &goal,
+                              const planning::Kinematics &chain, const ArmState::Limits &limits,
+                              double timeout_s, const std::array<double, 4> &rates, const planning::Profiles &profiles,
+                              const std::optional<planning::Pose> &pose, const std::optional<ArmState::Angles> &angles,
+                              uint64_t epoch) -> py::object {
+                const auto deadline = arm_deadline(timeout_s);
+                const auto plan = [&] {
+                    py::gil_scoped_release unlock;
+                    return device.move_h75_pro_l(goal, chain, limits, deadline,
+                        {rates[0], rates[1], rates[2], rates[3]}, profiles, pose, angles, epoch);
+                }();
+                if (!plan) return py::none();
+                auto summary = arm_line_summary(plan->waypoints, rates[0], plan->measured, plan->scale,
+                                                plan->duration, plan->velocity, plan->angular_velocity);
+                summary["joint_limits_applied"] = true;
+                return summary;
+            });
+#endif
+        using FieldReader = decltype(&ArmDevice::read_h75_pro_currents);
+        for (const auto &[name, method] : std::array<std::pair<const char *, FieldReader>, 3>{{
+                 {"read_currents", &ArmDevice::read_h75_pro_currents},
+                 {"read_velocities", &ArmDevice::read_h75_pro_velocities},
+                 {"read_temperatures", &ArmDevice::read_h75_pro_temperatures},
+             }}) {
+            binding.def(name, [method](ArmDevice &device, double timeout_s) {
+                return (device.*method)(arm_deadline(timeout_s));
+            }, py::call_guard<py::gil_scoped_release>());
+        }
+        using ProControl = decltype(&ArmDevice::enable_pro);
+        for (const auto &[name, method] : std::array<std::pair<const char *, ProControl>, 2>{{
+                 {"enable", &ArmDevice::enable_pro}, {"release_brakes", &ArmDevice::release_pro},
+             }}) {
+            binding.def(name, [method](ArmDevice &device, double timeout_s, std::optional<uint64_t> epoch) {
+                (device.*method)(arm_deadline(timeout_s), epoch);
+            }, py::arg("timeout_s"), py::arg("expected_epoch") = py::none(), py::call_guard<py::gil_scoped_release>());
+        }
+        for (const auto &[name, method] : std::array<std::pair<const char *, void (ArmDevice::*)(tr::Deadline)>, 6>{{
+                 {"disable", &ArmDevice::disable_checked}, {"lock_brakes", &ArmDevice::lock_h75_pro_brakes},
+                 {"emergency_stop", &ArmDevice::emergency_stop_h75_pro}, {"resume", &ArmDevice::resume_h75_pro},
+                 {"stop", &ArmDevice::stop_h75_pro_motion}, {"shutdown", &ArmDevice::shutdown_h75_pro},
+             }}) {
+            binding.def(name, [method](ArmDevice &device, double timeout_s) {
+                (device.*method)(arm_deadline(timeout_s));
+            }, py::call_guard<py::gil_scoped_release>());
+        }
+#endif
     }
 #endif
 
