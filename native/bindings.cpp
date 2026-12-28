@@ -158,6 +158,11 @@ namespace {
         tr::DeviceSpec device;
         // Keep the Python waiter on the same signal across a channel rebind.
         const std::shared_ptr<tr::ChangeSignal> events = std::make_shared<tr::ChangeSignal>();
+        // Hand borrows its DeviceSession. Recovery runs without the GIL and
+        // can outlive the original endpoint. The caller must explicitly close
+        // its replacement even when a Python traceback retains HandRuntime.
+        using Endpoint = std::shared_ptr<tr::DeviceSession>;
+        std::shared_ptr<Endpoint> hand_endpoint;
 
         std::shared_ptr<tr::DeviceSession> bind_events(std::shared_ptr<tr::DeviceSession> session) {
             session->set_device_notification(events);
@@ -220,6 +225,8 @@ namespace {
             std::optional<linkerbot::hand::DeviceIdentity> expected;
             if (py::isinstance<linkerbot::hand::DiscoveryCandidate>(pinned)) {
                 expected = pinned.cast<const linkerbot::hand::DiscoveryCandidate &>().pin_endpoint(config);
+            } else if (py::isinstance<linkerbot::hand::DeviceIdentity>(pinned)) {
+                expected = pinned.cast<const linkerbot::hand::DeviceIdentity &>();
             } else if (!pinned.is_none()) {
                 expected.emplace();
                 expected->model = config.model;
@@ -234,10 +241,13 @@ namespace {
                         expected->hop_fields[key].second = field;
                 }
             }
+            hand_endpoint = std::make_shared<Endpoint>(attached);
             py::gil_scoped_release unlocked;
-            if (detect_l30)
-                expected = linkerbot::hand::select_l30_endpoint(attached->channel_session(), attached, config);
-            auto reconnect = [runtime = runtime, channel = channel.key, device = device](
+            if (detect_l30) {
+                auto detected = linkerbot::hand::select_l30_endpoint(attached->channel_session(), attached, config);
+                if (!expected) expected = std::move(detected);
+            }
+            auto reconnect = [runtime = runtime, channel = channel.key, device = device, slot = hand_endpoint](
                 const std::shared_ptr<tr::DeviceSession> &old, uint64_t generation, tr::Deadline until) mutable {
                 if (tr::Clock::now() >= until)
                     throw linkerbot::hand::TimeoutError("recovery deadline expired before rebinding");
@@ -248,7 +258,9 @@ namespace {
                 }
                 if (tr::Clock::now() >= until)
                     throw linkerbot::hand::TimeoutError("recovery deadline expired after physical recovery");
-                return runtime.rebind_device(channel, old, device, until);
+                auto next = runtime.rebind_device(channel, old, device, until);
+                std::atomic_store(slot.get(), next);
+                return next;
             };
             return std::make_unique<linkerbot::hand::HandDevice>(
                 std::move(config), attached, std::move(reconnect), std::move(expected));
@@ -389,6 +401,13 @@ PYBIND11_MODULE(_native, m) {
         .def("open", &Profile::open)
         .def("open_native", &Profile::open_native)
         .def("recover", &Profile::recover)
+        .def("close_device", [](Profile &p, const Profile::Endpoint &original, double until) {
+            const auto active = p.hand_endpoint ? std::atomic_load(p.hand_endpoint.get()) : original;
+            if (!active)
+                throw can::ValidationError("missing endpoint to close");
+            py::gil_scoped_release unlock;
+            active->close_until(deadline(until));
+        })
 #ifdef LINKERBOT_HAS_HAND_RUNTIME
         .def("hand_device", &Profile::hand_device)
 #endif
@@ -412,17 +431,20 @@ PYBIND11_MODULE(_native, m) {
         .def("result", [](const tr::SendReceipt &t) {
             return ticket_result(t.result());
         })
-        .def_static("completed_results", [](const py::dict &pending) {
+        .def_static("completed_results", [](const py::dict &pending, uint64_t limit) {
             // The endpoint lock protects this snapshot. Publish Futures only
             // after returning to Python, outside all native and endpoint locks.
             py::list ready;
             for (auto [future, ticket] : pending) {
                 auto result = ticket.cast<const tr::SendReceipt &>().result();
-                if (result.outcome != tr::SendOutcome::pending)
+                if (result.outcome != tr::SendOutcome::pending) {
                     ready.append(py::make_tuple(future, ticket_result(result)));
+                    if (limit && ready.size() == limit)
+                        break;
+                }
             }
             return ready;
-        });
+        }, py::arg("pending"), py::arg("limit") = 0);
     py::class_<tr::RouteInbox, std::shared_ptr<tr::RouteInbox>>(m, "Inbox")
         .def("receive", &receive)
         .def("close", &tr::RouteInbox::close)
@@ -438,6 +460,7 @@ PYBIND11_MODULE(_native, m) {
         .def("check_recovery_allowed", &tr::DeviceSession::check_recovery_allowed,
              py::call_guard<py::gil_scoped_release>())
         .def("signal", &tr::DeviceSession::device_notification)
+        .def("completion_revision", &tr::DeviceSession::completion_revision)
         .def("submit", [](tr::DeviceSession &dev, tr::SendReceipt &ticket,
                           const std::vector<Frame> &frames, int64_t gap_us, std::string family,
                           int priority, std::optional<double> until, std::optional<int64_t> max_age_us,
@@ -462,7 +485,7 @@ PYBIND11_MODULE(_native, m) {
              [](const tr::DeviceSession &d) {
                  auto h = d.health();
                  return py::make_tuple(h.accepting, h.faulted, h.generation, h.channel_instance,
-                                       h.pending_fifo, h.pending_latest, h.in_flight,
+                                       h.pending_fifo, h.pending_latest, h.in_flight_frames,
                                        timestamp(h.oldest_pending), h.consecutive_send_errors);
              })
         .def("close", [](tr::DeviceSession &d, double until) {

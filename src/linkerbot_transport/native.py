@@ -7,12 +7,14 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 
 import can
 
 from ._python_can import ChannelClaim, canonical_channel, open_bus, rollback_bus_open
+from ._worker import WorkerThread, log_failure
 from .can import CANTransport
 from .can.can import CANMessageDispatcher, _validate_classic_receive
 from .contracts import TransportHealth, TransportState
@@ -151,7 +153,7 @@ class _Subscription:
             try:
                 self._callback()
             except BaseException:
-                _LOG.exception("native route notifier failed")
+                log_failure(_LOG.exception, "native route notifier failed")
         return closed
 
     def get_health(self):
@@ -347,7 +349,7 @@ class NativeDevice:
             if self._accepting:
                 return False
             raise DeviceNotReadyError("finish closing the previous session")
-        if self._thread is not None and self._thread.is_alive():
+        if self._thread is not None and not self._thread.exited.is_set():
             raise DeviceNotReadyError("previous callbacks are still running")
         self._profile = self._profile_for_channel()
         try:
@@ -361,25 +363,32 @@ class NativeDevice:
         self._closed_health = None
         self._closing = False
         self._stopped = False
+        self.tx._scanned_revision = None
         self._accepting = True
         return True
 
     def open(self):
-        with self._lifecycle, self._lock:
-            if not self._connect():
-                return
-            try:
-                self._thread = threading.Thread(
-                    target=self._notify,
-                    args=(self._session.signal(),),
-                    daemon=True,
-                    name="LinkerbotNative-" + self._identity,
-                )
-                self._thread.start()
-            except BaseException:
-                self._thread = None
-                self.close()
-                raise
+        failed = None
+        try:
+            with self._lifecycle, self._lock:
+                if not self._connect():
+                    return
+                try:
+                    self._thread = WorkerThread(
+                        target=self._notify,
+                        args=(self._session.signal(),),
+                        daemon=True,
+                        name="LinkerbotNative-" + self._identity,
+                    )
+                    self._thread.start()
+                except BaseException:
+                    # Revoke ownership before the worker can take the lock.
+                    failed, self._thread = self._thread, None
+                    self.close()
+                    raise
+        finally:
+            if failed is not None and failed.is_alive():
+                failed.wait_exited(self._timeout)
 
     def _open_native_session(self):
         """Borrow this device's existing C++ channel without a notifier thread."""
@@ -411,47 +420,59 @@ class NativeDevice:
         return self._session
 
     def _notify(self, signal):
+        owner = threading.current_thread()
         # Read the revision BEFORE collecting to avoid a lost wake-up. This
         # worker publishes futures and wake-ups only. It never sends or reads.
         while True:
             rev = signal.revision()
-            retry = False
-            with self._lock:
-                try:
-                    ready = self.tx.collect()
-                except Exception:
-                    _LOG.exception("native send results unavailable")
-                    ready, retry = (), True
-                routes = tuple(self._routes)
-                stopping = self._stopped
-            for receipt, result in ready:
-                try:
-                    receipt.publish(result)
-                except BaseException:
-                    # A callback can raise after Future has become terminal.
-                    # Retry conversion failures only for unpublished receipts.
-                    _LOG.exception("native send notification failed")
-                if receipt.done():
-                    with self._lock:
-                        self.tx.finish(receipt, result[0])
-                else:
-                    retry = True
-            notify_cycle = getattr(self, "_cycle_notify", None)
-            if notify_cycle is not None:
-                try:
-                    notify_cycle()
-                except BaseException:
-                    _LOG.exception("native cycle notification failed")
-            for route in routes:
-                if route.poll():
-                    with self._lock:
-                        self._routes.discard(route)
+            retry, stopping = self._notify_once(owner)
             if retry:
                 time.sleep(0.001)
                 continue
             if stopping:
                 return
             signal.wait(rev)
+
+    def _notify_once(self, owner):
+        # Drop callbacks, receipts and closed routes before waiting for more work.
+        retry = False
+        with self._lock:
+            # A delayed bootstrap cannot adopt a reopened device. Recovery
+            # may legitimately replace the session under the same worker.
+            if self._thread is not owner:
+                return False, True
+            try:
+                ready = self.tx.collect()
+            except Exception:
+                log_failure(_LOG.exception, "native send results unavailable")
+                ready, retry = (), True
+            routes = tuple(self._routes)
+            stopping = self._stopped
+        for receipt, result in ready:
+            try:
+                receipt.publish(result)
+            except BaseException:
+                # A callback can raise after Future has become terminal.
+                # Retry conversion failures only for unpublished receipts.
+                log_failure(_LOG.exception, "native send notification failed")
+            if receipt.done():
+                with self._lock:
+                    self.tx.finish(receipt, result[0])
+            else:
+                with self._lock:
+                    self.tx._scanned_revision = None
+                retry = True
+        notify_cycle = getattr(self, "_cycle_notify", None)
+        if notify_cycle is not None:
+            try:
+                notify_cycle()
+            except BaseException:
+                log_failure(_LOG.exception, "native cycle notification failed")
+        for route in routes:
+            if route.poll():
+                with self._lock:
+                    self._routes.discard(route)
+        return retry, stopping
 
     def hand_cycle(self, command_period_s, route):
         from ._hand_cycle import HandCycle
@@ -559,6 +580,7 @@ class NativeDevice:
                 self._session = self._profile.recover(
                     old, native_time(monotonic() + self._timeout)
                 )
+                self.tx._scanned_revision = None
             except BaseException:
                 self._accepting = self._accepting and old.health()[0]
                 raise
@@ -599,10 +621,25 @@ class NativeDevice:
         return self.tx.get_health()
 
     def close(self):
+        from ._native_tx import monotonic
+
+        self._close_until(monotonic() + self._timeout)
+
+    def _close_until(self, until):
+        """Share the caller's budget across admission, native drain and exit."""
         from ._native_tx import monotonic, native_time
 
-        with self._lifecycle:
-            with self._lock:
+        @contextmanager
+        def acquire(lock):
+            if not lock.acquire(timeout=max(0, until - monotonic())):
+                raise TimeoutError("native CAN close timed out waiting for ownership")
+            try:
+                yield
+            finally:
+                lock.release()
+
+        with acquire(self._lifecycle):
+            with acquire(self._lock):
                 if self._session is None:
                     return
                 session, thread = self._session, self._thread
@@ -617,13 +654,14 @@ class NativeDevice:
                         )
                     except Exception:
                         # A failed channel may no longer have a readable profile.
-                        _LOG.warning(
-                            "native CAN health unavailable on close", exc_info=True
+                        log_failure(
+                            _LOG.warning,
+                            "native CAN health unavailable on close",
+                            exc_info=True,
                         )
-            until = monotonic() + self._timeout
             if not self._stopped:
-                session.close(native_time(until))
-                with self._lock:
+                self._profile.close_device(session, native_time(until))
+                with acquire(self._lock):
                     self._stopped = True
                     session.signal().notify()
             elif thread is threading.current_thread():
@@ -632,10 +670,9 @@ class NativeDevice:
         # A callback may itself close the device. Never join while holding
         # the lifecycle lock or let a concurrent closer retire a new session.
         if thread and thread is not threading.current_thread():
-            thread.join(max(0, until - monotonic()))
-            if thread.is_alive():
+            if not thread.wait_exited(max(0, until - monotonic())):
                 raise TimeoutError("native CAN notification thread has not stopped")
-        with self._lifecycle, self._lock:
+        with acquire(self._lifecycle), acquire(self._lock):
             if self._session is not session:
                 return
             if self._closed_health is not None:
@@ -662,10 +699,10 @@ def _shutdown():
         try:
             device.close()
         except Exception:
-            _LOG.exception("native CAN shutdown failed")
+            log_failure(_LOG.exception, "native CAN shutdown failed")
 
     for cleanup in tuple(_FAILED_OPEN.values()):
         try:
             cleanup.stop()
         except Exception:
-            _LOG.exception("native CAN rollback failed")
+            log_failure(_LOG.exception, "native CAN rollback failed")
