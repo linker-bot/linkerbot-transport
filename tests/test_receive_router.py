@@ -358,6 +358,37 @@ def test_abort_only_stops_the_selected_generation(generation) -> None:
     router.close()
 
 
+def test_repeated_terminal_reads_keep_original_cause_and_bounded_traceback():
+    router = ReceiveRouter[int, int](lambda message: message)
+    router.open(generation=1)
+    routes = [router.subscribe(1), router.subscribe(2)]
+    cause = OSError("adapter gone")
+    failure = TransportError("connection failed", cause=cause)
+    try:
+        raise failure from cause
+    except TransportError:
+        original = failure.__traceback__
+        router.abort(failure)
+
+    depths = []
+    for i in range(100):
+        route = routes[i % 2]
+        with pytest.raises(TransportError) as raised:
+            if i % 4 < 2:
+                route.receive(timeout_s=0)
+            else:
+                route.try_receive()
+        assert raised.value is failure and raised.value.__cause__ is cause
+        trace = raised.value.__traceback__
+        depth = 0
+        while trace is not original:
+            assert trace is not None
+            depth += 1
+            trace = trace.tb_next
+        depths.append(depth)
+    assert depths[4:] == depths[:-4]
+
+
 @pytest.mark.parametrize("generation", [True, -1, 1.5])
 def test_invalid_abort_generation_leaves_routes_untouched(generation) -> None:
     router = ReceiveRouter[int, int](lambda message: message)

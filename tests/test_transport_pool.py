@@ -3,9 +3,17 @@
 import threading
 from collections.abc import Callable
 
+import can
 import pytest
 
 from linkerbot_transport._managed import ManagedMessageTransport
+from linkerbot_transport.can import CANTransport
+from linkerbot_transport.canfd import (
+    CANFDMessage,
+    CANFDTransport,
+    PythonCANFDTransport,
+    SocketCANFDTransport,
+)
 from linkerbot_transport.contracts import TransportState
 from linkerbot_transport.errors import ClosedError, TransportError
 from linkerbot_transport.pool import SharedTransportPool
@@ -64,6 +72,44 @@ def test_pool_shares_connection_until_last_lease_closes() -> None:
     assert transport.get_health().state is TransportState.CLOSED
     assert pool.lease_count("can0") == 0
     assert pool.active_keys() == ()
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "args"),
+    [
+        (CANTransport, ("offline", "virtual")),
+        (CANFDTransport, (0, 0)),
+        (SocketCANFDTransport, ("offline",)),
+        (PythonCANFDTransport, ("offline", "socketcan")),
+    ],
+)
+def test_pool_isolates_injected_dispatchers_by_factory(descriptor, args):
+    pool = SharedTransportPool()
+    created = []
+
+    def factory(on_error):
+        created.append(FakeDispatcher(on_error))
+        return created[-1]
+
+    def acquire(make_dispatcher):
+        transport = descriptor(*args, dispatcher_factory=make_dispatcher)
+        assert transport.pool_key != descriptor(*args).pool_key
+        return pool.acquire(transport.pool_key, lambda: transport)
+
+    msg = (
+        can.Message(arbitration_id=1)
+        if descriptor is CANTransport
+        else CANFDMessage(1, b"")
+    )
+    with acquire(lambda callback: factory(callback)) as other:
+        with acquire(factory) as first, acquire(factory) as same:
+            assert first is same and first is not other
+            first.send(msg).result(timeout=1)
+            assert not created[0].sent and created[1].sent == [msg]
+        assert created[1].stop_count == 1
+        other.send(msg).result(timeout=1)
+    assert created[0].sent == [msg] and created[0].stop_count == 1
+    assert not pool.active_keys()
 
 
 def test_lease_close_is_idempotent_and_access_after_close_fails() -> None:

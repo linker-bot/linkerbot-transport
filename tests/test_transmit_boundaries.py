@@ -7,10 +7,42 @@ import textwrap
 import threading
 import weakref
 
+import can
 import pytest
 
 from linkerbot_transport import SendOutcome, SendReceipt, TransmitArbiter, TransmitMode
 from linkerbot_transport.errors import ClosedError, TransportError
+
+
+def test_reused_can_message_is_frozen_on_each_admission():
+    sent = []
+
+    def dispatch(message):
+        sent.append((message.arbitration_id, bytes(message.data)))
+        return SendReceipt.completed()
+
+    msg = can.Message(arbitration_id=61, is_extended_id=False, data=[1])
+
+    def frames():
+        for i in (2, 3):
+            msg.arbitration_id, msg.data[0] = 60 + i, i
+            yield msg
+
+    arbiter = TransmitArbiter(dispatch, mode=TransmitMode.CALLER)
+    arbiter.open(generation=1)
+    try:
+        arbiter.submit_fifo(msg, endpoint_id="arm")
+        arbiter.submit_fifo_batch(frames(), endpoint_id="arm")
+        arbiter.drain()
+        key = dict(endpoint_id="arm", command_family="position")
+        arbiter.submit_latest(msg, **key)
+        msg.arbitration_id, msg.data[0] = 64, 4
+        arbiter.replace_latest_if_pending(msg, **key)
+        msg.arbitration_id, msg.data[0] = 67, 7
+        arbiter.drain()
+        assert sent == [(60 + i, bytes([i])) for i in range(1, 5)]
+    finally:
+        arbiter.close()
 
 
 @pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit])
@@ -420,14 +452,14 @@ def test_first_cleanup_sigint_keeps_unpublished_receipt_for_retry(operation):
         receipts = [arbiter.submit_fifo(i, endpoint_id='device') for i in range(3)]
         # Caller cleanup publishes queued receipts before its orphaned claim.
         target_receipt = receipts[1] if operation == 'drain' else receipts[0]
-        lines, start = inspect.getsourcelines(SendReceipt._fail)
+        lines, start = inspect.getsourcelines(SendReceipt._complete)
         target = start + next(i for i, line in enumerate(lines)
-                              if 'self._outcome = SendOutcome.FAILED' in line)
+                              if 'self.set_exception(error)' in line)
         fired = False
         def trace(frame, event, arg):
             global fired
             if (not fired and event == 'line'
-                    and frame.f_code is SendReceipt._fail.__code__
+                    and frame.f_code is SendReceipt._complete.__code__
                     and frame.f_locals.get('self') is target_receipt
                     and frame.f_lineno == target):
                 fired = True

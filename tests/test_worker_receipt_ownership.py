@@ -67,6 +67,81 @@ def create_dispatcher(monkeypatch, kind, backend, *, join_timeout_s=1.0):
     return flexible.CANFDMessageDispatcher(interface=backend, start_send_worker=False)
 
 
+@pytest.mark.parametrize("outcome", list(SendOutcome))
+def test_receipt_callback_allows_cross_thread_observation(outcome):
+    receipt = SendReceipt()
+    observed, blocked = [], []
+
+    def read_status():
+        observed.append((receipt.outcome, receipt.claimed_at_s, receipt.claimed_order))
+        observed.append(receipt._fail(ClosedError("late cancellation")))
+
+    reader = threading.Thread(target=read_status)
+
+    def on_done(_):
+        reader.start()
+        reader.join(1)
+        blocked.append(reader.is_alive())
+
+    receipt.add_done_callback(on_done)
+    if outcome is SendOutcome.FAILED:
+        assert receipt._fail(ClosedError("closed"))
+    elif outcome is SendOutcome.SUPERSEDED:
+        assert receipt._supersede()
+    else:
+        assert receipt._dispatch()
+    reader.join(1)
+    assert blocked == [False]
+    assert observed == [(outcome, receipt.claimed_at_s, receipt.claimed_order), False]
+
+
+def test_competing_completion_cannot_replace_reserved_result(monkeypatch):
+    receipt = SendReceipt()
+    entered, release = threading.Event(), threading.Event()
+    publish = receipt.set_result
+    callbacks = []
+
+    def blocked(result):
+        entered.set()
+        assert release.wait(2)
+        publish(result)
+
+    receipt.add_done_callback(lambda done: callbacks.append(done.outcome))
+    monkeypatch.setattr(receipt, "set_result", blocked)
+    publisher = threading.Thread(target=receipt._supersede)
+    publisher.start()
+    try:
+        assert entered.wait(1) and not receipt.done()
+        assert not receipt._claim()
+        assert not receipt._fail(ClosedError("racing close"))
+        assert not receipt._dispatch()
+    finally:
+        release.set()
+        publisher.join(1)
+    assert receipt.result(timeout=1).outcome is SendOutcome.SUPERSEDED
+    assert callbacks == [SendOutcome.SUPERSEDED]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, OSError])
+def test_arbiter_can_reopen_after_refused_worker_start(monkeypatch, failure):
+    def refuse(worker):
+        raise failure("cannot create worker")
+
+    arbiter = TransmitArbiter(lambda frame: SendReceipt.completed(), join_timeout_s=0.1)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        with pytest.raises(failure):
+            arbiter.open(generation=1)
+    arbiter.close()
+    arbiter.close()
+    arbiter.open(generation=2)
+    try:
+        sent = arbiter.submit_fifo(1, endpoint_id="one")
+        assert sent.result(timeout=1).generation == 2
+    finally:
+        arbiter.close()
+
+
 @pytest.mark.parametrize("before_target", [False, True])
 def test_interrupted_start_keeps_worker_until_actual_exit(monkeypatch, before_target):
     gate = threading.Event()

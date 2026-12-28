@@ -9,7 +9,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from linkerbot_transport._worker import WorkerThread
+from linkerbot_transport._worker import (
+    WorkerThread,
+    log_failure,
+    notify_dispatcher_failure,
+)
 from linkerbot_transport.contracts import _MAX_SEND_BATCH_FRAMES
 from linkerbot_transport.errors import (
     ClosedError,
@@ -147,10 +151,16 @@ class CANFDMessageDispatcher:
         self._consecutive_send_errors = 0
         self._immediate_dispatch = threading.local()
         self._recv_thread = WorkerThread(
-            target=self._recv_loop, daemon=True, name="CANFDMessageDispatcher.recv_loop"
+            on_failure=self._handle_bus_error,
+            target=self._recv_loop,
+            daemon=True,
+            name="CANFDMessageDispatcher.recv_loop",
         )
         self._send_thread = WorkerThread(
-            target=self._send_loop, daemon=True, name="CANFDMessageDispatcher.send_loop"
+            on_failure=self._handle_bus_error,
+            target=self._send_loop,
+            daemon=True,
+            name="CANFDMessageDispatcher.send_loop",
         )
         try:
             self._recv_thread.start()
@@ -160,8 +170,9 @@ class CANFDMessageDispatcher:
             try:
                 CANFDMessageDispatcher.stop(self)
             except BaseException as cleanup_error:
-                self._logger.exception(
-                    "CAN FD startup rollback failed; cleanup must retry"
+                log_failure(
+                    self._logger.exception,
+                    "CAN FD startup rollback failed; cleanup must retry",
                 )
                 setattr(error, "_failed_dispatcher", self)
                 if isinstance(error, Exception) and not isinstance(
@@ -195,13 +206,16 @@ class CANFDMessageDispatcher:
         return True
 
     def _notify_bus_error(self, error: Exception) -> None:
-        self._receipts.fail_all(_send_error(error, "CANFD bus unavailable"))
-        self._logger.error(f"CANFD bus fatal error, stopping dispatcher: {error}")
-        if self._on_bus_error is not None:
-            try:
-                self._on_bus_error(error)
-            except Exception as callback_error:
-                self._logger.error(f"Error in on_bus_error callback: {callback_error}")
+        log_failure(
+            self._logger.error, "CANFD bus fatal error, stopping dispatcher: %s", error
+        )
+        notify_dispatcher_failure(
+            self._receipts,
+            _send_error(error, "CANFD bus unavailable"),
+            error,
+            self._on_bus_error,
+            self._logger,
+        )
 
     def _recv_loop(self) -> None:
         consecutive_errors = 0
@@ -221,14 +235,16 @@ class CANFDMessageDispatcher:
                     return
                 consecutive_errors += 1
                 if consecutive_errors >= self._max_consecutive_errors:
-                    self._logger.error(
+                    log_failure(
+                        self._logger.error,
                         "CANFD receive failed after %d consecutive errors: %s",
                         consecutive_errors,
                         error,
                     )
                     self._handle_bus_error(error)
                     return
-                self._logger.warning(
+                log_failure(
+                    self._logger.warning,
                     "CANFD receive error (%d/%d): %s",
                     consecutive_errors,
                     self._max_consecutive_errors,
@@ -246,7 +262,7 @@ class CANFDMessageDispatcher:
             try:
                 callback(message)
             except Exception as error:
-                self._logger.error("Error in callback: %s", error)
+                log_failure(self._logger.error, "Error in callback: %s", error)
         for predicate, callback in filtered:
             if not self._is_running():
                 return
@@ -254,7 +270,7 @@ class CANFDMessageDispatcher:
                 if predicate(message) and self._is_running():
                     callback(message)
             except Exception as error:
-                self._logger.error("Error in filtered callback: %s", error)
+                log_failure(self._logger.error, "Error in filtered callback: %s", error)
 
     def subscribe(self, callback: Callable[[CANFDMessage], None]) -> None:
         """Register a callback to receive every CANFD message.
@@ -306,53 +322,50 @@ class CANFDMessageDispatcher:
                 continue
             if first is None:
                 return
-            # Opportunistic batching: drain whatever frames are already queued
-            # up to SEND_BATCH_MAX, but never block — if there's only one
-            # frame ready, send it immediately rather than introducing latency
-            # by waiting for more.
-            batch: list[_QueuedSend] = [first]
-            if send_batch is not None and self.SEND_BATCH_MAX > 1:
-                while len(batch) < self.SEND_BATCH_MAX:
-                    try:
-                        following = self._send_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if following is None:
-                        break
-                    batch.append(following)
             try:
-                if send_batch is not None and len(batch) > 1:
-                    self._transmit(
-                        lambda: send_batch([queued.message for queued in batch]),
-                        "CANFD background send failed",
-                        receipts=tuple(queued.receipt for queued in batch),
-                    )
-                else:
-                    # Either backend lacks batch support, or only one frame
-                    # was ready — both paths fall through to per-frame send.
-                    self._transmit(
-                        lambda: self._interface.send(first.message),
-                        "CANFD background send failed",
-                        receipts=tuple(queued.receipt for queued in batch),
-                    )
+                success = self._send_group(first, send_batch)
+            finally:
+                del first
+            if success:
                 consecutive_errors = 0
-                self._receipts.succeed_many(tuple(queued.receipt for queued in batch))
-                # Optional pacing; default 0 means rely entirely on the vendor
-                # USB stack. A previous version
-                # spun `while time.monotonic() < deadline: pass` here which
-                # pegged one CPU core and capped throughput at ~3300 frames/s.
                 if self.SEND_INTERVAL_S > 0:
                     time.sleep(self.SEND_INTERVAL_S)
-            except Exception as error:
-                send_error = _send_error(error, "CANFD background send failed")
-                for queued in batch:
-                    self._receipts.fail(queued.receipt, send_error)
+            else:
                 if not self._is_running():
                     return
                 consecutive_errors += 1
-                # This local count controls queue backoff only. The failure
-                # threshold is shared with synchronous sends in _transmit.
+                # This count controls backoff only; _transmit owns the fault threshold.
                 time.sleep(_error_backoff_s(consecutive_errors))
+
+    def _send_group(self, first: _QueuedSend, send_batch) -> bool:
+        # Drain only frames already available. Keep the batch and its callbacks
+        # scoped to this send, even if the next queue read blocks indefinitely.
+        batch = [first]
+        if send_batch is not None:
+            while len(batch) < self.SEND_BATCH_MAX:
+                try:
+                    following = self._send_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if following is None:
+                    break
+                batch.append(following)
+        receipts = tuple(queued.receipt for queued in batch)
+
+        def send() -> None:
+            if len(batch) > 1:
+                send_batch([queued.message for queued in batch])
+            else:
+                self._interface.send(first.message)
+
+        try:
+            self._transmit(send, "CANFD background send failed", receipts=receipts)
+        except Exception as error:
+            failure = _send_error(error, "CANFD background send failed")
+            for receipt in receipts:
+                self._receipts.fail(receipt, failure)
+            return False
+        return True
 
     def send(self, message: CANFDMessage) -> CANFDSendReceipt:
         """Enqueue a frame and return its physical-transmission receipt.
@@ -478,7 +491,8 @@ class CANFDMessageDispatcher:
                     classified = _send_error(error, operation)
                     if classified.code in (ErrorCode.TRANSPORT, ErrorCode.TIMEOUT):
                         self._consecutive_send_errors += 1
-                        self._logger.warning(
+                        log_failure(
+                            self._logger.warning,
                             "CANFD send error (%d/%d): %s",
                             self._consecutive_send_errors,
                             self._max_consecutive_errors,
@@ -495,10 +509,15 @@ class CANFDMessageDispatcher:
                         raise
                     raise classified from error
                 else:
+                    if receipts:
+                        self._receipts.confirm_many(receipts)
                     self._consecutive_send_errors = 0
         finally:
             if fatal_error is not None:
                 self._notify_bus_error(fatal_error)
+        if receipts:
+            # Callbacks may stop or send again; never run them under either lock.
+            self._receipts.publish_many(receipts)
 
     @contextmanager
     def immediate_dispatch(
@@ -557,16 +576,17 @@ class CANFDMessageDispatcher:
             except queue.Full:
                 # A full queue already makes get() runnable.
                 pass
-        self._receipts.fail_all(
-            ClosedError("CANFD dispatcher stopped before queued send completed")
-        )
+        stopped = ClosedError("CANFD dispatcher stopped before queued send completed")
+        self._receipts.fail_all(stopped, defer_claimed=True)
         with self._subscribers_lock:
             self._subscribers.clear()
             self._filtered_subscribers.clear()
         current = threading.current_thread()
         running_threads = self._join_worker_threads(current)
+        self._receipts.fail_all(stopped)
         if running_threads:
-            self._logger.warning(
+            log_failure(
+                self._logger.warning,
                 "CANFD worker threads did not stop before interface close: %s",
                 ", ".join(thread.name for thread in running_threads),
             )
@@ -630,9 +650,10 @@ class CANFDMessageDispatcher:
     def _close_interface_after_transmit_drain(self) -> LinkerbotError | None:
         transmit_idle = self._transmit_lock.acquire(timeout=THREAD_JOIN_TIMEOUT_S)
         if not transmit_idle:
-            self._logger.warning(
+            log_failure(
+                self._logger.warning,
                 "CANFD transmit did not stop before interface close; "
-                "requesting backend shutdown"
+                "requesting backend shutdown",
             )
             return self._close_interface()
         try:

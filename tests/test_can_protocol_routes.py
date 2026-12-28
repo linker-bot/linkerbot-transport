@@ -66,9 +66,10 @@ def test_default_routes_remain_exact_and_custom_policy_has_a_distinct_key():
         return dispatcher
 
     transport = CANTransport("virtual", dispatcher_factory=factory)
-    assert transport.pool_key == CANTransport("virtual").pool_key
+    default = CANTransport("virtual")
+    assert transport.pool_key != default.pool_key
     custom = CANTransport("virtual", route_key_of=address)
-    assert custom.pool_key != transport.pool_key
+    assert custom.pool_key != default.pool_key
     assert custom.pool_key == CANTransport("virtual", route_key_of=address).pool_key
     transport.open()
     try:

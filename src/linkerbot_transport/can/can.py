@@ -21,7 +21,11 @@ from linkerbot_transport._python_can import (
     validate_channel,
 )
 from linkerbot_transport._socketcan_statistics import socketcan_statistics
-from linkerbot_transport._worker import WorkerThread
+from linkerbot_transport._worker import (
+    WorkerThread,
+    log_failure,
+    notify_dispatcher_failure,
+)
 from linkerbot_transport.errors import (
     ClosedError,
     ErrorCode,
@@ -134,10 +138,16 @@ class CANMessageDispatcher:
         self._consecutive_send_errors = 0
         self._immediate_dispatch = threading.local()
         self._recv_thread = WorkerThread(
-            target=self._recv_loop, daemon=True, name="CANMessageDispatcher.recv_loop"
+            on_failure=self._handle_bus_error,
+            target=self._recv_loop,
+            daemon=True,
+            name="CANMessageDispatcher.recv_loop",
         )
         self._send_thread = WorkerThread(
-            target=self._send_loop, daemon=True, name="CANMessageDispatcher.send_loop"
+            on_failure=self._handle_bus_error,
+            target=self._send_loop,
+            daemon=True,
+            name="CANMessageDispatcher.send_loop",
         )
         # Set up all cleanup state before acquiring the physical resource.
         self._statistics = None
@@ -169,8 +179,9 @@ class CANMessageDispatcher:
                 # Do not dispatch to a subclass's partially initialized stop().
                 CANMessageDispatcher.stop(self)
             except BaseException as cleanup_error:
-                self._logger.exception(
-                    "CAN startup rollback failed; cleanup must retry"
+                log_failure(
+                    self._logger.exception,
+                    "CAN startup rollback failed; cleanup must retry",
                 )
                 # ManagedMessageTransport can retain this otherwise unreturned
                 # object. Preserve the original exception, including Ctrl+C.
@@ -211,13 +222,16 @@ class CANMessageDispatcher:
         return True
 
     def _notify_bus_error(self, error: Exception) -> None:
-        self._receipts.fail_all(_send_error(error, "CAN bus unavailable"))
-        self._logger.error("CAN bus fatal error, stopping dispatcher: %s", error)
-        if self._on_bus_error is not None:
-            try:
-                self._on_bus_error(error)
-            except Exception as callback_error:
-                self._logger.error("Error in on_bus_error callback: %s", callback_error)
+        log_failure(
+            self._logger.error, "CAN bus fatal error, stopping dispatcher: %s", error
+        )
+        notify_dispatcher_failure(
+            self._receipts,
+            _send_error(error, "CAN bus unavailable"),
+            error,
+            self._on_bus_error,
+            self._logger,
+        )
 
     def _recv_loop(self) -> None:
         """Background thread loop for receiving and dispatching CAN messages.
@@ -238,20 +252,13 @@ class CANMessageDispatcher:
                     continue
                 if not self._is_running():
                     return
-                with self._subscribers_lock:
-                    subscribers_copy = self._subscribers[:]
-                for callback in subscribers_copy:
-                    if not self._is_running():
-                        return
-                    try:
-                        callback(msg)
-                    except Exception as error:
-                        self._logger.error("Error in callback: %s", error)
+                self._dispatch(msg)
             except Exception as error:
                 if not self._is_running():
                     return
                 consecutive_errors += 1
-                self._logger.warning(
+                log_failure(
+                    self._logger.warning,
                     "CAN receive error (%d/%d): %s",
                     consecutive_errors,
                     self._max_consecutive_errors,
@@ -261,6 +268,17 @@ class CANMessageDispatcher:
                     self._handle_bus_error(error)
                     return
                 time.sleep(_error_backoff_s(consecutive_errors))
+
+    def _dispatch(self, msg: can.Message) -> None:
+        with self._subscribers_lock:
+            subscribers = self._subscribers[:]
+        for callback in subscribers:
+            if not self._is_running():
+                return
+            try:
+                callback(msg)
+            except Exception as error:
+                log_failure(self._logger.error, "Error in callback: %s", error)
 
     def subscribe(self, callback: Callable[[can.Message], None]) -> None:
         """Register a callback to receive CAN messages.
@@ -301,15 +319,17 @@ class CANMessageDispatcher:
                     "CAN background send failed",
                     receipts=(queued.receipt,),
                 )
-                self._receipts.succeed(queued.receipt)
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
             except Exception as error:
-                send_error = _send_error(error, "CAN background send failed")
-                self._receipts.fail(queued.receipt, send_error)
+                self._receipts.fail(
+                    queued.receipt, _send_error(error, "CAN background send failed")
+                )
                 if not self._is_running():
                     return
+            finally:
+                del queued
 
     def send(self, msg: can.Message) -> SendReceipt:
         """Enqueue a CAN message and return its physical-send receipt.
@@ -418,7 +438,8 @@ class CANMessageDispatcher:
                     classified = _send_error(error, operation)
                     if classified.code in (ErrorCode.TRANSPORT, ErrorCode.TIMEOUT):
                         self._consecutive_send_errors += 1
-                        self._logger.warning(
+                        log_failure(
+                            self._logger.warning,
                             "CAN send error (%d/%d): %s",
                             self._consecutive_send_errors,
                             self._max_consecutive_errors,
@@ -435,12 +456,17 @@ class CANMessageDispatcher:
                         raise
                     raise classified from error
                 else:
+                    if receipts:
+                        self._receipts.confirm_many(receipts)
                     self._consecutive_send_errors = 0
         finally:
             # Latch failure before another sender can enter, then notify only
             # after releasing the transmit lock: callbacks may stop/recover.
             if fatal_error is not None:
                 self._notify_bus_error(fatal_error)
+        if receipts:
+            # Callbacks may stop or send again; never run them under either lock.
+            self._receipts.publish_many(receipts)
 
     @contextmanager
     def immediate_dispatch(
@@ -480,9 +506,8 @@ class CANMessageDispatcher:
         with self._error_lock:
             self._error_reported = True
             self._running = False
-        self._receipts.fail_all(
-            ClosedError("CAN dispatcher stopped before queued send completed")
-        )
+        stopped = ClosedError("CAN dispatcher stopped before queued send completed")
+        self._receipts.fail_all(stopped, defer_claimed=True)
         if self._statistics is not None:
             self._statistics.close()
         with self._subscribers_lock:
@@ -490,8 +515,10 @@ class CANMessageDispatcher:
         current = threading.current_thread()
 
         running_threads = self._join_worker_threads(current)
+        self._receipts.fail_all(stopped)
         if running_threads:
-            self._logger.warning(
+            log_failure(
+                self._logger.warning,
                 "CAN worker threads did not stop before bus shutdown: %s",
                 ", ".join(thread.name for thread in running_threads),
             )
@@ -545,9 +572,10 @@ class CANMessageDispatcher:
     def _shutdown_bus_after_transmit_drain(self) -> LinkerbotError | None:
         transmit_idle = self._transmit_lock.acquire(timeout=THREAD_JOIN_TIMEOUT_S)
         if not transmit_idle:
-            self._logger.warning(
+            log_failure(
+                self._logger.warning,
                 "CAN transmit did not stop before bus shutdown; "
-                "shutting down the bus to interrupt it"
+                "shutting down the bus to interrupt it",
             )
             return self._shutdown_bus()
         try:
