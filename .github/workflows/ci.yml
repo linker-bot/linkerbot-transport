@@ -11,15 +11,15 @@ on:
         type: string
         default: linker-bot
       dependency_ref:
-        description: Dependency branch, tag or commit (empty uses normal defaults)
+        description: Shared branch, tag or commit (empty uses each repository's default branch)
         type: string
         default: ""
       hand_ref:
-        description: Hand SDK branch, tag or commit (empty uses dependency_ref or the pinned SDK snapshot)
+        description: Hand Python branch, tag or commit (overrides dependency_ref)
         type: string
         default: ""
       arm_ref:
-        description: Arm SDK branch, tag or commit (empty uses dependency_ref or the pinned SDK snapshot)
+        description: Arm Python branch, tag or commit (overrides dependency_ref)
         type: string
         default: ""
       full_matrix:
@@ -27,7 +27,19 @@ on:
         type: boolean
         default: false
       arm_ros_ref:
-        description: linkerbot-arm-ros2-sdk branch, tag or commit (empty uses dependency_ref/main)
+        description: Arm ROS 2 branch, tag or commit (overrides dependency_ref)
+        type: string
+        default: ""
+      transport_cpp_ref:
+        description: Transport C++ branch, tag or commit (overrides dependency_ref)
+        type: string
+        default: ""
+      hand_cpp_ref:
+        description: Hand C++ branch, tag or commit (overrides dependency_ref)
+        type: string
+        default: ""
+      arm_cpp_ref:
+        description: Arm C++ branch, tag or commit (overrides dependency_ref)
         type: string
         default: ""
   schedule:
@@ -46,7 +58,6 @@ defaults:
 
 env:
   CI_DEPENDENCY_OWNER: ${{ inputs.dependency_owner || 'linker-bot' }}
-  CI_DEPENDENCY_REF: ${{ inputs.dependency_ref || 'main' }}
   PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
   PYTHONDONTWRITEBYTECODE: "1"
 
@@ -86,6 +97,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: resolve-consumers
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -97,7 +109,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ needs.resolve-consumers.outputs.transport_sha }}
       - uses: ./.github/actions/native-sources
+        with: &native-refs
+          dependency-owner: ${{ env.CI_DEPENDENCY_OWNER }}
+          transport-cpp-ref: ${{ needs.resolve-consumers.outputs.transport_cpp_sha }}
+          hand-cpp-ref: ${{ needs.resolve-consumers.outputs.hand_cpp_sha }}
+          arm-cpp-ref: ${{ needs.resolve-consumers.outputs.arm_cpp_sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -133,13 +151,16 @@ jobs:
 
   package:
     name: Build and install
+    needs: resolve-consumers
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ needs.resolve-consumers.outputs.transport_sha }}
       - uses: ./.github/actions/native-sources
+        with: *native-refs
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
@@ -179,44 +200,71 @@ jobs:
       hand_sha: ${{ steps.revisions.outputs.hand_sha }}
       arm_sha: ${{ steps.revisions.outputs.arm_sha }}
       arm_ros2_sha: ${{ steps.revisions.outputs.arm_ros2_sha }}
+      transport_cpp_sha: ${{ steps.revisions.outputs.transport_cpp_sha }}
+      hand_cpp_sha: ${{ steps.revisions.outputs.hand_cpp_sha }}
+      arm_cpp_sha: ${{ steps.revisions.outputs.arm_cpp_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # An empty ref on an external checkout selects that repository's default branch.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-python-sdk
           path: .ci/hand
-          ref: ${{ inputs.hand_ref || inputs.dependency_ref || 'b9ed1af70e47b44a3dd10d97b19bd8e87a8469e5' }}
+          ref: ${{ inputs.hand_ref || inputs.dependency_ref }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
-          ref: ${{ inputs.arm_ref || inputs.dependency_ref || '88b42b857cb51983b619d611dddb9671de10f887' }}
+          ref: ${{ inputs.arm_ref || inputs.dependency_ref }}
       - uses: actions/checkout@v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-ros2-sdk
           path: .ci/arm-ros2
-          ref: ${{ inputs.arm_ros_ref || env.CI_DEPENDENCY_REF }}
-      - name: Pin and record source revisions for all consumer jobs
+          ref: ${{ inputs.arm_ros_ref || inputs.dependency_ref }}
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-transport-cpp
+          path: .ci/native/transport
+          ref: ${{ inputs.transport_cpp_ref || inputs.dependency_ref }}
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-cpp-sdk
+          path: .ci/native/hand
+          ref: ${{ inputs.hand_cpp_ref || inputs.dependency_ref }}
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-cpp-sdk
+          path: .ci/native/arm
+          ref: ${{ inputs.arm_cpp_ref || inputs.dependency_ref }}
+      - name: Pin and record source revisions for all CI jobs
         id: revisions
         run: |
           mkdir -p reports
-          for name in transport hand arm; do
-            repo=".ci/$name"
-            if [[ "$name" == transport ]]; then repo=.; fi
-            revision=$(git -C "$repo" rev-parse HEAD)
-            echo "${name}_sha=$revision" >> "$GITHUB_OUTPUT"
-            echo "$name $revision" | tee -a reports/source-revisions.txt
+          record() {
+            local revision
+            # Do not let Git fall back to the parent checkout.
+            test -e "$2/.git"
+            revision=$(git -C "$2" rev-parse --verify HEAD)
+            echo "${1}_sha=$revision" >> "$GITHUB_OUTPUT"
+            echo "${1//_/-} $revision" | tee -a reports/source-revisions.txt
+          }
+          record transport .
+          record hand .ci/hand
+          record arm .ci/arm
+          for sdk in transport hand arm; do
+            record "${sdk}_cpp" ".ci/native/$sdk"
           done
-          if [[ -e .ci/arm-ros2/.git ]]; then
-            revision=$(git -C .ci/arm-ros2 rev-parse HEAD)
-            echo "arm_ros2_sha=$revision" >> "$GITHUB_OUTPUT"
-            echo "arm-ros2 $revision" | tee -a reports/source-revisions.txt
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            record arm_ros2 .ci/arm-ros2
           fi
       - uses: actions/upload-artifact@v7
         if: always()
@@ -248,6 +296,7 @@ jobs:
           path: .ci/hand
           ref: ${{ needs.resolve-consumers.outputs.hand_sha }}
       - uses: ./.github/actions/native-sources
+        with: *native-refs
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -307,6 +356,7 @@ jobs:
           path: .ci/arm
           ref: ${{ needs.resolve-consumers.outputs.arm_sha }}
       - uses: ./.github/actions/native-sources
+        with: *native-refs
       - uses: actions/setup-python@v7
         if: runner.os != 'Windows'
         with:
@@ -395,6 +445,7 @@ jobs:
           path: .ci/arm
           ref: ${{ needs.resolve-consumers.outputs.arm_sha }}
       - uses: ./.github/actions/native-sources
+        with: *native-refs
       - uses: ./.github/actions/four-devices
         with:
           python-version: ${{ matrix.python }}
@@ -427,6 +478,7 @@ jobs:
           path: .ci/arm-ros2
           ref: ${{ needs.resolve-consumers.outputs.arm_ros2_sha }}
       - uses: ./.github/actions/native-sources
+        with: *native-refs
       - uses: actions/setup-python@v7
         with:
           python-version: "3.10"

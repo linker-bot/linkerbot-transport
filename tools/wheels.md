@@ -37,6 +37,19 @@ Run these commands in a clean environment. Verify the full wheel before
 installing it alongside Hand and Arm. The partial build option is for
 standalone Transport development only. Never distribute partial wheels.
 
+## CI and release inputs
+
+CI resolves the default branch of each external repository once per run.
+Each platform uses the same commits, recorded in the
+`consumer-source-revisions` artifact. In **Run workflow**, use
+`dependency_ref` for a shared branch, tag or SHA, or override individual
+repositories with `hand_ref`, `arm_ref`, `arm_ros_ref`, `transport_cpp_ref`,
+`hand_cpp_ref` and `arm_cpp_ref`. Individual refs take precedence.
+
+Release rehearsals use the [pinned C++ inputs](../.github/actions/native-sources/action.yml)
+and build their own source archive. A release tag promotes the verified
+candidate for the same commit; it does not publish the daily CI wheel.
+
 To prepare a release from the three reviewed checkouts, run
 `python -m build --sdist`. Use that archive as the sole input for every
 cibuildwheel job. Each installed wheel is checked with
