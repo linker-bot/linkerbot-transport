@@ -27,6 +27,7 @@ assert callable(native.HandRuntime.read_force)
 assert callable(native.HandRuntimeConfig.serial_line)
 assert native.hand_serial_discovery_line is True
 assert native.hand_force_sample_schema == 2
+assert native.hand_hop_tactile_pages is True
 assert native.discover_hand_endpoints and native.HandDiscoveryCandidate
 assert callable(native.ArmDevice)
 assert native.arm_pro_control_revision >= 2

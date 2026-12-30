@@ -3,7 +3,9 @@
 使用 Python 3.10 或更新版本。以下示例假设源码仓库位于 `~/src`，使用名为
 `py-linkerbot` 的虚拟环境；editable 安装会直接使用源码目录的代码。
 
-请使用配套的 2.0.x 源码和 C++17 编译器，原生扩展会按以下目录名查找依赖。
+请使用 C++17 编译器。构建 Transport 2.1.1 时，Hand C++ 使用 2.1.1，
+Transport C++ 和 Arm C++ 均使用 2.1.0。具体提交见[原生构建依赖](../.github/actions/native-sources/action.yml)。
+原生扩展会按以下目录名查找依赖。
 
 ```bash
 mkdir -p ~/src

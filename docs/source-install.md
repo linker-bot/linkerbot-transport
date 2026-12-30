@@ -4,7 +4,10 @@ Use Python 3.10 or newer. The examples assume the checkout is under `~/src`
 and use an environment named `py-linkerbot`. Editable installation uses the
 checkout's code.
 
-Use matching 2.0.x sources and a C++17 compiler. The directory names below are used by the native build.
+Use a C++17 compiler. Build Transport 2.1.1 with Hand C++ 2.1.1 and
+Transport C++ and Arm C++ 2.1.0. For the exact source revisions, see the
+[native build inputs](../.github/actions/native-sources/action.yml).
+The native build looks for the directory names below.
 
 ```bash
 mkdir -p ~/src
