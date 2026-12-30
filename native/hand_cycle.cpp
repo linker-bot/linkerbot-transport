@@ -5,6 +5,7 @@
 #include <linkerbot/hand/hand_cycle.hpp>
 #endif
 #include <pybind11/stl.h>
+#include <type_traits>
 
 namespace py = pybind11;
 namespace tr = linkerbot::transport;
@@ -40,14 +41,11 @@ namespace {
             };
             const bool force = is(0, "read") && is(1, "force");
             const bool selector = force && is(2, "select_data");
-            const bool verify = force && is(2, "verify_data") && tag.size() == 4;
             if (!(is(0, "hop_vector") || (tag.size() == 2 && (is(0, "command") || is(0, "read"))) ||
-                  is(0, "hop_save") || selector || verify || (force && is(2, "data"))))
+                  is(0, "hop_save") || selector || (force && is(2, "data"))))
                 return py::none();
             auto h = hc::hop_reply(key[1].cast<uint32_t>(), request.attr("data").cast<std::string>(), selector);
-            if (verify)
-                h.echo = std::string(1, static_cast<char>(tag[3].cast<uint8_t>()));
-            if (selector || verify)
+            if (selector)
                 return py::make_tuple(h.id, h.control, h.start, h.length, py::bytes(h.echo));
             return py::make_tuple(h.id, h.control, h.start, h.length);
         }
@@ -261,6 +259,11 @@ void bind_hand_cycle(py::module_ &m) {
 #ifdef LINKERBOT_HAS_HAND_CPP
     bind_commands(m);
     m.def("hand_response_match", &response_match);
+    // A wheel can be built against a separately pinned Hand C++ checkout.
+    // Only the new sensor poll signature omits the batch policy argument.
+    m.attr("hand_hop_tactile_pages") = py::bool_(
+        std::is_invocable_v<decltype(&HandCycle::set_hop_sensor_poll), HandCycle &,
+                            std::optional<double>, uint32_t, bool, bool, bool, double, double>);
 #endif
     m.attr("_hop_ranges") = true;
 #ifdef LINKERBOT_HAS_HAND_CLASSIC

@@ -527,7 +527,6 @@ void bind_hand_runtime(py::module_ &m) {
             return py::tuple(py::make_tuple(*t.request_id));
         })
         .def_readwrite("hop_brs", &Config::hop_brs)
-        .def_readwrite("o30_tactile_batch_reads", &Config::o30_tactile_batch_reads)
         .def_readwrite("command_rate_hz", &Config::command_rate_hz)
         .def_readwrite("discrete_queue_capacity", &Config::discrete_queue_capacity)
         .def_readwrite("read_waiter_capacity", &Config::read_waiter_capacity)
