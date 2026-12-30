@@ -4,7 +4,7 @@
 device SDKs. It provides classic CAN, CAN FD, exact receive routing, observable
 send results, shared connection leases, and bounded transmit scheduling.
 
-[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/2.1.0/README_zh.md)
+[简体中文](https://github.com/linker-bot/linkerbot-transport/blob/2.1.1/README_zh.md)
 
 ## Install
 
@@ -20,7 +20,7 @@ python -m pip install "linkerbot-arm[kinetix]"
 Pick the SDK you need. For Transport alone, install
 `"linkerbot-transport[all]"` or choose `[can]`, `[canfd]` or `[rs485]`.
 
-The full 2.1.0 wheel includes O6B, H75 Pro and per-axis A7 Lite MIT
+The full 2.1.1 wheel includes O6B, H75 Pro and per-axis A7 Lite MIT
 commands and feedback. H75 Pro supports PP profiles, fault reset and drive
 zero calibration. All seven axes default to zero offsets. Choose H75 Pro
 explicitly; discovery cannot distinguish it from H75.
@@ -28,13 +28,15 @@ explicitly; discovery cannot distinguish it from H75.
 Use `arm_protocol.mit_axis_limits` for A7 Lite's seven ranges. Transport
 counts all seven frames of an active batch as in flight through cooldown.
 
-### Install matching 2.1.0 wheels
+### Install matching wheels
 
-Hand and Arm 2.1 require Transport `>=2.1.0,<3`. Upgrade them together if
-they share a Python environment. Do not mix 1.x and 2.x.
+Hand 2.1.1 requires Transport `>=2.1.1,<3` for the new HOP tactile bindings.
+**Upgrade Hand and Transport together.** Hand 2.1.0 uses a removed native
+option and cannot run with Transport 2.1.1, even if `pip check` succeeds.
+To roll back, pin both packages to 2.1.0. Arm can stay on 2.1.0.
 
 ```bash
-python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
+python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.1" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.1"
 python -m pip check
 ```
 

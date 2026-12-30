@@ -3,7 +3,7 @@
 `linkerbot-transport` 是 Linkerbot 设备 SDK 共用的物理通信层，提供经典 CAN、
 CAN FD、精确接收路由、可观测发送回执、共享连接租约和有界发送调度。
 
-[English](https://github.com/linker-bot/linkerbot-transport/blob/2.1.0/README.md)
+[English](https://github.com/linker-bot/linkerbot-transport/blob/2.1.1/README.md)
 
 ## 安装
 
@@ -16,18 +16,21 @@ python -m pip install "linkerbot-arm[kinetix]"
 
 只使用通信层时，安装 `"linkerbot-transport[all]"`，或按需选择 `[can]`、`[canfd]`、`[rs485]`。
 
-2.1.0 完整 wheel 包含 O6B、H75 Pro 和 A7 Lite 的逐轴 MIT 指令与反馈。
+2.1.1 完整 wheel 包含 O6B、H75 Pro 和 A7 Lite 的逐轴 MIT 指令与反馈。
 H75 Pro 支持 PP 速度曲线、清错和驱动标零，七轴软件零偏默认均为 0。
 自动发现无法区分 H75 和 H75 Pro，使用 Pro 时请显式指定型号。
 
 可通过 `arm_protocol.mit_axis_limits` 获取 A7 Lite 七轴量程。七轴批次在冷却结束前均计为 7 帧在途。
 
-### 安装配套的 2.1.0 wheel
+### 安装配套的 wheel
 
-Hand 和 Arm 2.1 需要 Transport `>=2.1.0,<3`。在同一个 Python 环境使用时请一起升级，避免混用 1.x 和 2.x。
+Hand 2.1.1 的 HOP 触觉接口要求 Transport `>=2.1.1,<3`。
+**请同时升级 Hand 和 Transport。** Hand 2.1.0 仍会设置已删除的原生参数，
+即使 `pip check` 通过，也不能搭配 Transport 2.1.1 使用。
+如需回退，请将两者都固定为 2.1.0。Arm 可继续使用 2.1.0。
 
 ```bash
-python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.0" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.0"
+python -m pip install --only-binary=linkerbot-transport "linkerbot-hand==2.1.1" "linkerbot-arm[kinetix]==2.1.0" "linkerbot-transport==2.1.1"
 python -m pip check
 ```
 
