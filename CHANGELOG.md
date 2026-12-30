@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-30
+
+### Changed
+- Expose the native HOP tactile page reader to Hand 2.1.1. Remove the O30 batch option and the obsolete end-of-read selector check. Selector replies still have to match the requested finger.
+
+### Migration
+- Upgrade Hand and Transport together to 2.1.1. Hand 2.1.0 still sets the removed option and cannot use Transport 2.1.1, even if the resolver accepts the pair. To roll back, pin both packages to 2.1.0. Arm can remain on 2.1.0.
+
 ## [2.1.0] - 2026-12-28
 
 ### Added
