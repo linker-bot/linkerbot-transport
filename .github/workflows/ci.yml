@@ -207,19 +207,50 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Resolve matching branches for coordinated release PRs
+        id: paired
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.repository == 'linker-bot/linkerbot-transport' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$GITHUB_HEAD_REF" == release/* ]] || exit 0
+          ref="refs/heads/$GITHUB_HEAD_REF"
+          git check-ref-format "$ref"
+          resolve() {
+            local key=$1 repo=$2 match sha status
+            if match=$(git ls-remote --exit-code --refs "https://github.com/linker-bot/$repo.git" "$ref"); then
+              sha=${match%%$'\t'*}
+              [[ "$sha" =~ ^[0-9a-f]{40}$ && "$match" == "$sha"$'\t'"$ref" ]]
+              echo "$key=$sha" >> "$GITHUB_OUTPUT"
+              echo "$repo: matching release branch at $sha"
+            else
+              status=$?
+              # Only an absent branch may fall back to the default checkout.
+              if [[ "$status" != 2 ]]; then exit "$status"; fi
+              echo "$repo: no matching release branch; using default branch"
+            fi
+          }
+          resolve hand linkerbot-hand-python-sdk
+          resolve arm linkerbot-arm-python-sdk
+          resolve transport_cpp linkerbot-transport-cpp
+          resolve hand_cpp linkerbot-hand-cpp-sdk
+          resolve arm_cpp linkerbot-arm-cpp-sdk
       # An empty ref on an external checkout selects that repository's default branch.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-python-sdk
           path: .ci/hand
-          ref: ${{ inputs.hand_ref || inputs.dependency_ref }}
+          ref: ${{ inputs.hand_ref || inputs.dependency_ref || steps.paired.outputs.hand }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-python-sdk
           path: .ci/arm
-          ref: ${{ inputs.arm_ref || inputs.dependency_ref }}
+          ref: ${{ inputs.arm_ref || inputs.dependency_ref || steps.paired.outputs.arm }}
       - uses: actions/checkout@v7
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
@@ -232,19 +263,19 @@ jobs:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-transport-cpp
           path: .ci/native/transport
-          ref: ${{ inputs.transport_cpp_ref || inputs.dependency_ref }}
+          ref: ${{ inputs.transport_cpp_ref || inputs.dependency_ref || steps.paired.outputs.transport_cpp }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-hand-cpp-sdk
           path: .ci/native/hand
-          ref: ${{ inputs.hand_cpp_ref || inputs.dependency_ref }}
+          ref: ${{ inputs.hand_cpp_ref || inputs.dependency_ref || steps.paired.outputs.hand_cpp }}
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           repository: ${{ env.CI_DEPENDENCY_OWNER }}/linkerbot-arm-cpp-sdk
           path: .ci/native/arm
-          ref: ${{ inputs.arm_cpp_ref || inputs.dependency_ref }}
+          ref: ${{ inputs.arm_cpp_ref || inputs.dependency_ref || steps.paired.outputs.arm_cpp }}
       - name: Pin and record source revisions for all CI jobs
         id: revisions
         run: |

@@ -39,7 +39,12 @@ standalone Transport development only. Never distribute partial wheels.
 
 ## CI and release inputs
 
-CI resolves the default branch of each external repository once per run.
+CI normally resolves the default branch of each dependency once per run.
+For a pull request from a `release/*` branch in the official Transport
+repository, CI first looks for the same branch in each official dependency.
+Only a missing branch falls back to the default; a failed lookup stops CI.
+Pull requests from forks always use the default branches.
+
 Each platform uses the same commits, recorded in the
 `consumer-source-revisions` artifact. In **Run workflow**, use
 `dependency_ref` for a shared branch, tag or SHA, or override individual
